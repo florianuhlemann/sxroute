@@ -11,14 +11,19 @@ Every design rule comes from the board's .kicad_pro / .kicad_dru, router prefere
 (project_rules.py); the rules used, with their source, are written to <out>.rules.md.
 """
 import argparse
+import fnmatch
 import json
 import math
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
+from collections import Counter, defaultdict
 
 import pcbnew
 
@@ -26,6 +31,109 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import project_rules as PR  # noqa: E402
 
 T, F = pcbnew.ToMM, pcbnew.FromMM
+
+
+def read_net_classes(b, rules):
+    """the classes of every net and the values that follow from them, as KiCad resolves them"""
+    def val(nc, has, get, k, scale=T):
+        return scale(getattr(nc, get)()) if getattr(nc, has)() else rules["classes"]["Default"][k]
+    found = {}
+    for name, info in b.GetNetsByName().items():
+        nc = info.GetNetClassSlow()
+        names = sorted((c for c in rules["classes"] if nc.ContainsNetclassWithName(c)), key=lambda c: rules["classes"][c]["order"]) or ["Default"]
+        found[str(name)] = (names, {
+            "width": val(nc, "HasTrackWidth", "GetTrackWidth", "width"), "clearance": val(nc, "HasClearance", "GetClearance", "clearance"),
+            "via_dia": val(nc, "HasViaDiameter", "GetViaDiameter", "via_dia"), "via_drill": val(nc, "HasViaDrill", "GetViaDrill", "via_drill"),
+            "pair_width": val(nc, "HasDiffPairWidth", "GetDiffPairWidth", "pair_width"),
+            "pair_gap": val(nc, "HasDiffPairGap", "GetDiffPairGap", "pair_gap")})
+    PR.assign_nets(rules, found)
+
+
+def board_outline(b, clearance):
+    """-> (box [x0, y0, x1, y1] around the board outline, rule areas for what lies inside the box but outside the board:
+    notches, slots, holes, rounded corners), widened by the edge clearance"""
+    ps = pcbnew.SHAPE_POLY_SET()
+    if not b.GetBoardPolygonOutlines(ps, False) or not ps.OutlineCount():
+        sys.exit("the board outline (Edge.Cuts) is not closed: KiCad cannot tell what is inside the board")
+    bb = ps.BBox()
+    box = pcbnew.SHAPE_POLY_SET()
+    box.NewOutline()
+    for x, y in ((bb.GetLeft(), bb.GetTop()), (bb.GetRight(), bb.GetTop()), (bb.GetRight(), bb.GetBottom()), (bb.GetLeft(), bb.GetBottom())):
+        box.Append(x, y)
+    box.BooleanSubtract(ps)
+    # 0.005 mm for the chords of rounded edges
+    box.Inflate(F(clearance + 0.005), pcbnew.CORNER_STRATEGY_ROUND_ALL_CORNERS, F(0.005))
+    return [round(T(v), 4) for v in (bb.GetLeft(), bb.GetTop(), bb.GetRight(), bb.GetBottom())], areas(box, [None])
+
+
+def areas(ps, layers, tracks=True, vias=True):
+    """polygon set -> rule areas for the router, one per polygon and layer (None: every layer)"""
+    out = []
+    for outline, holes in poly_rings(ps):
+        if len(outline) < 3:
+            continue
+        xs, ys = [p[0] for p in outline], [p[1] for p in outline]
+        for layer in layers:
+            out.append({"layer": layer, "x0": min(xs), "y0": min(ys), "x1": max(xs), "y1": max(ys), "poly": outline,
+                        "holes": holes, "tracks": tracks, "vias": vias})
+    return out
+
+
+def pad_hole(p, x, y, rules):
+    """hole of a pad whose copper is centred at x, y -> (drill for the router, rule areas). The router knows round
+    holes in the middle of a pad; a slot or a hole off the middle becomes rule areas"""
+    d, at = p.GetDrillSize(), p.GetPosition()
+    if d.x <= 0:
+        return 0.0, []
+    if d.x == d.y and math.hypot(T(at.x) - x, T(at.y) - y) < 0.01:
+        return T(d.x), []
+    g = rules["global"]
+    ring = min((c["via_dia"] - c["via_drill"]) / 2 for c in rules["classes"].values())
+    bare = p.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH
+    keep = []
+    # bare hole: no copper near it at all (KiCad counts a bare slot as board edge as well); every hole: no via whose
+    # hole would come too close
+    free = max(g["hole_copper"], g["edge_clearance"]) if d.x != d.y else g["hole_copper"]
+    for on, dist, tracks in ((bare, free, True), (True, max(0.0, g["hole_to_hole"] - ring), False)):
+        if on:
+            ps = pcbnew.SHAPE_POLY_SET()
+            p.TransformHoleToPolygon(ps, F(dist), F(0.005), pcbnew.ERROR_OUTSIDE)
+            keep += areas(ps, [None], tracks=tracks)
+    return 0.0, keep
+
+
+def copper_graphics(b, RL, idx):
+    """drawings and text on routed copper layers (board and footprints) as kept zones: other nets keep their clearance.
+    A drawing without a net that lies on pads of one net belongs to that net"""
+    out = []
+    pads = [p for f in b.GetFootprints() for p in f.Pads()]
+    for q in list(b.GetDrawings()) + [q for f in b.GetFootprints() for q in list(f.GraphicalItems()) + [f.Reference(), f.Value()]]:
+        if isinstance(q, pcbnew.PCB_TEXT) and not q.IsVisible():
+            continue
+        for i, l in enumerate(RL):
+            if not q.IsOnLayer(l):
+                continue
+            ps = pcbnew.SHAPE_POLY_SET()
+            q.TransformShapeToPolygon(ps, l, 0, F(0.005), pcbnew.ERROR_OUTSIDE)
+            ps.Simplify()
+            net = q.GetNetname() if isinstance(q, pcbnew.BOARD_CONNECTED_ITEM) else ""
+            if not net:
+                on = set()
+                for p in pads:
+                    if p.IsOnLayer(l) and p.GetBoundingBox().Intersects(ps.BBox()):
+                        x = pcbnew.SHAPE_POLY_SET()
+                        p.TransformShapeToPolygon(x, l, 0, F(0.005), pcbnew.ERROR_INSIDE)
+                        x.BooleanIntersection(ps)
+                        if x.OutlineCount():
+                            on.add(p.GetNetname())
+                if len(on) > 1:
+                    print(f"note: copper drawing on {b.GetLayerName(l)} joins pads of {', '.join(sorted(on))} (a net tie?): not an obstacle")
+                    continue
+                net = on.pop() if on else ""
+            for outline, holes in poly_rings(ps):
+                if len(outline) >= 3:
+                    out.append({"net": idx.get(net, -1), "layer": i, "outline": outline, "holes": holes, "policy": "keep", "name": "drawing"})
+    return out
 
 
 def route_layers(b, pf):
@@ -57,23 +165,23 @@ def extract(b, rules, grid, iterations, via_cost):
     names = sorted({p.GetNetname() for f in b.GetFootprints() for p in f.Pads() if p.GetNetname()})
     idx = {n: i for i, n in enumerate(names)}
     routed = [n for n in names if n not in pf["unrouted_nets"]]
-    PAIRS = PR.pairs(rules, routed)
+    count = Counter(p.GetNetname() for f in b.GetFootprints() for p in f.Pads())
+    PAIRS = PR.pairs([n for n in routed if count[n] > 1])          # a member with one pad has nothing to route
     in_pair = {n for pr in PAIRS for n in pr}
     nets = []
     for n in names:
-        k = PR.net_class(rules, n)
-        c = rules["classes"][k]
+        c = PR.net_rule(rules, n)
         e = {"name": n, "width": c["pair_width"] if n in in_pair else c["width"],
              "clearance": max(c["clearance"], g["clearance"]),
              "pref_clearance": max(c["clearance"], g["clearance"], pf["pref_clearance"]),
-             "priority": pf["priority"].get(k, 1), "route": n not in pf["unrouted_nets"],
+             "priority": next((pf["priority"][k] for k in c["names"] if k in pf["priority"]), 1), "route": n not in pf["unrouted_nets"],
              "via_dia": c["via_dia"], "via_drill": c["via_drill"]}
-        if k in pf["critical"]:
+        if set(c["names"]) & set(pf["critical"]):
             e["critical"] = True
         if n in in_pair:
             e["shovable"] = False
         nets.append(e)
-    pads = []
+    pads, hole_areas = [], []
     for f in b.GetFootprints():
         for p in f.Pads():
             bb = p.GetBoundingBox()
@@ -93,12 +201,13 @@ def extract(b, rules, grid, iterations, via_cost):
                     pcbnew.PAD_SHAPE_RECTANGLE, pcbnew.PAD_SHAPE_ROUNDRECT, pcbnew.PAD_SHAPE_OVAL, pcbnew.PAD_SHAPE_CHAMFERED_RECT):
                 sz, th = p.GetSize(pcbnew.F_Cu), p.GetOrientation().AsRadians()
                 d["axis"] = [T(sz.x) / 2, T(sz.y) / 2, math.cos(th), -math.sin(th)]     # KiCad: y down, angle against the clock
+            d["drill"], more = pad_hole(p, d["x"], d["y"], rules)
+            hole_areas += more
             pads.append(d)
     fixed = fixed_copper(b, RL, idx)
     # neck-down (skill: "necked only at fine-pitch pads"): a track leaving a pad must fit between the pad's foreign
     # neighbours with their clearance (the larger of the two classes) and the router's half-grid margin
     marg = grid / 2
-    from collections import defaultdict
     hsh = defaultdict(list)                       # 1.5 mm buckets: the neighbour search is linear, not quadratic
     for q in pads:
         hsh[(int(q["x"] // 1.5), int(q["y"] // 1.5))].append(q)
@@ -123,11 +232,10 @@ def extract(b, rules, grid, iterations, via_cost):
         lim = max(g["min_track"], int(lim * 100) / 100)       # 0.01 mm steps, never below the project minimum
         if lim < w - 1e-6:
             d["width"] = lim
-    keep = rule_areas(b, RL)
-    zones = copper_zones(b, RL, idx, pf)
-    eb = b.GetBoardEdgesBoundingBox()
-    out = {"grid": grid, "outline": [round(T(eb.GetLeft()) + 0.05, 4), round(T(eb.GetTop()) + 0.05, 4),
-                                    round(T(eb.GetRight()) - 0.05, 4), round(T(eb.GetBottom()) - 0.05, 4)],
+    outline, off_board = board_outline(b, g["edge_clearance"])
+    keep = rule_areas(b, RL) + off_board + hole_areas
+    zones = copper_zones(b, RL, idx, pf) + copper_graphics(b, RL, idx)
+    out = {"grid": grid, "outline": outline,
            "edge_clearance": g["edge_clearance"], "hole_clearance": g["hole_to_hole"], "hole_copper": g["hole_copper"],
            "layers": [b.GetLayerName(l) for l in RL],
            "via": {"dia": rules["classes"]["Default"]["via_dia"], "drill": rules["classes"]["Default"]["via_drill"], "cost": via_cost},
@@ -185,15 +293,16 @@ def extract(b, rules, grid, iterations, via_cost):
                           for q in pf.get("swap_groups", [])]
     # pairs: each member is measured between its two pads farthest apart (socket -> resistor, resistor -> ESP32)
     pl = []
+
+    def far_ends(net):
+        ps = [i for i, q in enumerate(pads) if q["net"] == idx[net]]
+        return max(([a, c] for a in ps for c in ps if a < c), default=None,
+                   key=lambda e: (pads[e[0]]["x"] - pads[e[1]]["x"]) ** 2 + (pads[e[0]]["y"] - pads[e[1]]["y"]) ** 2)
     for pn, nn in PAIRS:
-        if pn not in idx or nn not in idx:
-            continue
-        def ends(net):
-            ps = [i for i, q in enumerate(pads) if q["net"] == idx[net]]
-            return max(((a, c) for a in ps for c in ps if a < c),
-                       key=lambda e: (pads[e[0]]["x"] - pads[e[1]]["x"]) ** 2 + (pads[e[0]]["y"] - pads[e[1]]["y"]) ** 2)
-        gap = max(rules["classes"][PR.net_class(rules, pn)]["pair_gap"], g["clearance"])
-        pl.append({"p": idx[pn], "n": idx[nn], "gap": gap, "max_skew": pf["pair_max_skew"], "ends_p": list(ends(pn)), "ends_n": list(ends(nn))})
+        ep, en = far_ends(pn), far_ends(nn)
+        if ep and en:
+            gap = max(PR.net_rule(rules, pn)["pair_gap"], g["clearance"])
+            pl.append({"p": idx[pn], "n": idx[nn], "gap": gap, "max_skew": pf["pair_max_skew"], "ends_p": ep, "ends_n": en})
     # a pair already laid in fixed copper (a locked block) is done; the router only couples and matches the rest
     fixed_nets = {f["net"] for f in fixed["segments"]} | {v["net"] for v in fixed["vias"]}
     pl = [q for q in pl if q["p"] not in fixed_nets and q["n"] not in fixed_nets]
@@ -204,8 +313,6 @@ def extract(b, rules, grid, iterations, via_cost):
 def bundles(spec, nets, in_pair):
     """router.json "bundles" -> [{nets (indices), order, gap}]. "auto": nets that share a name up to a trailing number
     (CPU_A0, CPU_A1, ...), at least four of them; a list: names or patterns with *"""
-    import fnmatch
-    import re
     free = [i for i, n in enumerate(nets) if n["route"] and n["name"] not in in_pair]
     out = []
     if spec == "auto":
@@ -248,13 +355,7 @@ def rule_areas(b, RL):
         ls = [i for i, l in enumerate(RL) if z.IsOnLayer(l)]
         if not ls:
             continue
-        for outline, holes in poly_rings(z.Outline()):
-            if len(outline) < 3:
-                continue
-            xs, ys = [p[0] for p in outline], [p[1] for p in outline]
-            for layer in ([None] if len(ls) == len(RL) else ls):
-                keep.append({"layer": layer, "x0": min(xs), "y0": min(ys), "x1": max(xs), "y1": max(ys), "poly": outline,
-                             "holes": holes, "tracks": bool(z.GetDoNotAllowTracks()), "vias": bool(z.GetDoNotAllowVias())})
+        keep += areas(z.Outline(), [None] if len(ls) == len(RL) else ls, bool(z.GetDoNotAllowTracks()), bool(z.GetDoNotAllowVias()))
     return keep
 
 
@@ -301,7 +402,7 @@ def keep_filter(spec, rules):
         return lambda t: False
     if spec.startswith("classes:"):
         cls = set(spec[8:].split(","))
-        return lambda t: PR.net_class(rules, t.GetNetname()) in cls
+        return lambda t: bool(cls & set(PR.net_rule(rules, t.GetNetname())["names"]))
     if spec.startswith("nets:"):
         names = {ln.strip() for ln in open(spec[5:]) if ln.strip() and not ln.startswith("#")}
         return lambda t: t.GetNetname() in names
@@ -408,8 +509,6 @@ def plot_open(b, data, res, path):
 
 def plot_congestion(data, res, base):
     """negotiation history per layer: <base>.congestion.json and one greyscale-to-red PNG per layer (10 px per mm square)"""
-    import struct
-    import zlib
     c = res.get("congestion")
     if not c:
         return
@@ -445,7 +544,6 @@ def run_drc(path):
     except (OSError, ValueError):
         print("--drc: no report written")
         return
-    from collections import Counter
     errs = Counter(v["type"] for v in d.get("violations", []) if v.get("severity") == "error")
     warns = sum(1 for v in d.get("violations", []) if v.get("severity") != "error")
     unc = d.get("unconnected_items", [])
@@ -492,8 +590,8 @@ class Run:
 
 
 def route_tries(a, data):
-    """up to 1 + --retries runs, --jobs at the same time: the first clean result wins and stops the others, otherwise
-    the best one counts. Returns (result, log, "seed .., batch ..") or (None, reason, "")."""
+    """up to 1 + --retries runs, --jobs at the same time: the first clean result (or one whose open pads no try can
+    connect) wins and stops the others, otherwise the best one counts. Returns (result, log, "seed .., batch ..") or (None, reason, "")."""
     cores = os.cpu_count() or 2
     x0, y0, x1, y1 = data["outline"]
     mcells = (x1 - x0) * (y1 - y0) / data["grid"] ** 2 * len(data["layers"]) / 1e6
@@ -530,6 +628,9 @@ def route_tries(a, data):
                     best = (c, log, name)
                 if not c["unrouted"] and not c["conflicts"]:
                     return best
+                if not c["conflicts"] and len(c["unrouted"]) == c["stats"]["hopeless"]:
+                    print("every open pad is closed in by fixed things: another try cannot connect it", flush=True)
+                    return best
     finally:
         for _, r in running:
             r.stop()
@@ -556,7 +657,6 @@ def main():
                     "memory limit asks for it). Above 1 the first clean result wins, so it can differ between runs")
     ap.add_argument("--keep", default="locked", help="existing tracks and vias that stay as fixed copper: locked "
                     "(default), all, none, classes:Clock,Power, nets:<file>")
-    ap.add_argument("--keep-locked", dest="keep", action="store_const", const="locked", help="same as --keep locked")
     ap.add_argument("--mem-limit", type=float, default=None, help="GB; the router refuses to start above it")
     ap.add_argument("--timeout", type=float, default=3600, help="seconds per router run; a run over it counts as failed")
     ap.add_argument("--drc", action="store_true", help="run kicad-cli DRC (zones refilled) on the result and print it")
@@ -568,6 +668,7 @@ def main():
     base = os.path.splitext(a.inp)[0]
     rules = PR.load(a.inp, a.router_json)
     pf = rules["prefs"]
+    read_net_classes(b, rules)
     removed = strip(b, keep_filter(a.keep, rules))
     print(f"--keep {a.keep}: {len(list(b.GetTracks()))} tracks/vias kept, {removed} removed", flush=True)
 
@@ -587,13 +688,16 @@ def main():
         return
     a.bin = PR.find_bin(a.bin)
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())          # zone fills as they will be around the kept copper
-    data, PAIRS = extract(b, rules, a.grid or pf["grid"], a.iterations or pf["iterations"], a.via_cost or pf["via_cost"])
+    data, PAIRS = extract(b, rules, *(pf[k] if v is None else v for k, v in (("grid", a.grid), ("iterations", a.iterations), ("via_cost", a.via_cost))))
     if a.mem_limit is not None:
         data["mem_limit"] = a.mem_limit
     elif "mem_limit" in pf:
         data["mem_limit"] = pf["mem_limit"]
     rep = PR.report(rules, PAIRS)
     open(os.path.splitext(a.out)[0] + ".rules.md", "w").write(f"# Rules used for {os.path.basename(a.out)}\n\n{rep}\n")
+    for name, why in rules["ignored"]:
+        if why.startswith("unknown key"):
+            print(f"warning: router.json: {name}: {why}")
     for p in rules["problems"]:
         print("RULE PROBLEM:", p)
     if rules["problems"]:
@@ -657,7 +761,7 @@ def main():
         print(f"  pin swap: {len(res['swaps'])} pins changed -> {sw}. The netlist is NOT changed: until the schematic follows, "
               "the board shows shorts at these pins")
     for pr in res.get("pairs", []):
-        print(f"  pair {pr['p']} / {pr['n']}: {pr['len_p']:.3f} / {pr['len_n']:.3f} mm, skew {pr['skew']:.3f} mm, {pr['bumps']} bump(s)")
+        print(f"  pair {pr['p']} / {pr['n']}: {pr['len_p']:.3f} / {pr['len_n']:.3f} mm, skew {'unknown (open)' if pr['skew'] is None else format(pr['skew'], '.3f') + ' mm'}, {pr['bumps']} bump(s)")
     print("  stats:", json.dumps(res.get("stats", {})))
     apply(b, res)
     save()

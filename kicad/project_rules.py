@@ -1,8 +1,9 @@
 """Design rules for the router, read from the KiCad project.
 
 Sources, in this order:
-  1. <board>.kicad_pro  net classes (track width, clearance, via diameter / drill, diff-pair width / gap), the net
-                        class patterns, and the board-setup minimums (design_settings.rules);
+  1. <board>.kicad_pro  net classes (track width, clearance, via diameter / drill, diff-pair width / gap) and the
+                        board-setup minimums (design_settings.rules). Which class a net belongs to is asked from KiCad
+                        itself (assign_nets): patterns, direct assignments and several classes on one net;
   2. <board>.kicad_dru  custom rules: unconditional ones and those with a plain net-class condition. For distances
                         (clearances, edge, hole) the stricter of board setup and rule file is used: a router that is
                         stricter than DRC can never cause a DRC error. Via-size minimums follow KiCad's precedence
@@ -14,6 +15,7 @@ Anything the reader does not understand is listed in `ignored`, never dropped si
 
 usage: python3 project_rules.py <board.kicad_pcb> [router.json]   (prints the rule table)
 """
+import glob
 import json
 import os
 import re
@@ -24,7 +26,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def find_bin(explicit=None):
     """the sxroute binary: explicit path, $SXROUTE, a cargo build in ../router, or a prebuilt one in ../bin"""
-    import glob
     cands = [explicit, os.environ.get("SXROUTE"),
              os.path.join(HERE, "..", "router", "target", "release", "sxroute")] + sorted(glob.glob(os.path.join(HERE, "..", "bin", "sxroute*")))
     for c in cands:
@@ -43,6 +44,26 @@ def find_router_json(board, explicit=None):
         if c and os.path.exists(c):
             return os.path.abspath(c)
     raise SystemExit("no router.json found (looked at: " + ", ".join(filter(None, cands)) + ")")
+
+
+def load_prefs(path):
+    """router.json over the shipped defaults: a key that is missing keeps its default, also inside "variants".
+    Keys that start with _ are comments. -> (prefs, unknown keys)"""
+    with open(os.path.join(HERE, "router.default.json")) as fh:
+        prefs = json.load(fh)
+    with open(path) as fh:
+        own = json.load(fh)
+    own = {k: v for k, v in own.items() if not k.startswith("_")}
+    unknown = sorted(k for k in own if k not in prefs)
+    var = {k: v for k, v in prefs["variants"].items() if not k.startswith("_")}
+    for k, v in own.pop("variants", {}).items():
+        var[k] = dict(var[k], **v) if isinstance(var.get(k), dict) else v
+    prefs.update(own)
+    prefs["variants"] = var
+    return prefs, unknown
+
+
+UNITS = {None: 1.0, "mm": 1.0, "mil": 0.0254, "in": 25.4, "um": 0.001}
 DISTANCE = {"clearance": "clearance", "edge_clearance": "edge_clearance", "hole_clearance": "hole_copper",
             "hole_to_hole": "hole_to_hole", "physical_hole_clearance": "hole_edge"}
 NOT_ROUTING = {"silk_clearance", "text_height", "text_thickness", "courtyard_clearance"}
@@ -64,11 +85,9 @@ def sexp(text):
 
 
 def mm(v):
-    m = re.fullmatch(r"([0-9.]+)(mm|mil)?", v)
-    if not m:
-        return None
-    x = float(m.group(1))
-    return x * 0.0254 if m.group(2) == "mil" else x
+    """a length of a rule file in mm, None if it is not a plain number with a unit"""
+    m = re.fullmatch(r"(\d+\.?\d*|\.\d+)(mm|mil|in|um)?", v)
+    return float(m.group(1)) * UNITS[m.group(2)] if m else None
 
 
 def read_dru(path):
@@ -76,7 +95,9 @@ def read_dru(path):
     if not os.path.exists(path):
         return []
     out = []
-    for r in sexp(open(path).read()):
+    with open(path) as fh:
+        text = fh.read()
+    for r in sexp(text):
         if not (isinstance(r, list) and r and r[0] == "rule"):
             continue
         name, cond, cons = r[1], None, []
@@ -105,26 +126,29 @@ def pair_partner(name, names):
 
 def load(board, router_json=None):
     base = os.path.splitext(board)[0]
-    pro = json.load(open(base + ".kicad_pro"))
+    with open(base + ".kicad_pro") as fh:
+        pro = json.load(fh)
     rj = find_router_json(board, router_json)
-    prefs = json.load(open(rj))
+    prefs, unknown = load_prefs(rj)
     ns = pro["net_settings"]
     bs = pro["board"]["design_settings"]["rules"]
     src = []          # (rule, value, source) for the report
-    ignored = []
+    ignored = [(k, "unknown key in router.json (a typo?)") for k in unknown]
 
     def note(k, v, s):
         src.append((k, v, s))
         return v
 
     classes = {}
-    for c in ns["classes"]:
+    # KiCad leaves a value out where a class does not set it: the Default class counts then
+    dflt = next(c for c in ns["classes"] if c["name"] == "Default")
+    for c in (dict(dflt, **{k: v for k, v in c.items() if v is not None}) for c in ns["classes"]):
         n = c["name"]
         classes[n] = {"width": c["track_width"], "clearance": c["clearance"], "via_dia": c["via_diameter"],
-                      "via_drill": c["via_drill"], "pair_width": c["diff_pair_width"], "pair_gap": c["diff_pair_gap"]}
+                      "via_drill": c["via_drill"], "order": 2**31 if n == "Default" else c.get("priority", 0), "pair_width": c["diff_pair_width"], "pair_gap": c["diff_pair_gap"]}
         note(f"class {n}", f"width {c['track_width']}, clearance {c['clearance']}, via {c['via_diameter']}/{c['via_drill']}, "
                            f"pair {c['diff_pair_width']}/{c['diff_pair_gap']}", ".kicad_pro net_settings.classes")
-    patterns = {p["pattern"]: p["netclass"] for p in ns.get("netclass_patterns", [])}
+    class_min = {}    # minimums per class from the rule file
     g = {"clearance": bs["min_clearance"], "edge_clearance": bs["min_copper_edge_clearance"],
          "hole_copper": bs["min_hole_clearance"], "hole_to_hole": bs["min_hole_to_hole"], "hole_edge": 0.0,
          "min_track": bs["min_track_width"], "min_via_dia": bs["min_via_diameter"], "min_drill": bs["min_through_hole_diameter"],
@@ -134,13 +158,11 @@ def load(board, router_json=None):
         lo = vals.get("min")
         if c in NOT_ROUTING:
             continue
-        if cond and re.search(r"In[12]\.Cu", cond):
-            ignored.append((name, "inner layers, the board has 2"))
-            continue
         m = re.fullmatch(r"A\.NetClass == '([^']+)'", cond or "")
         if m and c in ("clearance", "track_width") and lo is not None and m.group(1) in classes:
             k = "clearance" if c == "clearance" else "width"
             classes[m.group(1)][k] = max(classes[m.group(1)][k], lo)
+            class_min.setdefault(m.group(1), {})[k] = classes[m.group(1)][k]
             note(f"class {m.group(1)} {k}", classes[m.group(1)][k], f".kicad_dru '{name}'")
             continue
         if c == "physical_hole_clearance" and cond == "B.Layer == 'Edge.Cuts'" and lo is not None:
@@ -165,6 +187,10 @@ def load(board, router_json=None):
         if c == "disallow" and set(vals.get("args", [])) <= {"micro_via", "buried_via", "blind_via"}:
             continue              # the router only makes through vias
         ignored.append((name, f"constraint {c}, condition {cond!r}: not understood by the router"))
+    # hole to board edge: a via's copper is kept so far away that its hole is far enough as well
+    ring = min((c["via_dia"] - c["via_drill"]) / 2 for c in classes.values())
+    if g["hole_edge"] - ring > g["edge_clearance"]:
+        g["edge_clearance"], gs["edge_clearance"] = round(g["hole_edge"] - ring, 4), gs["hole_edge"] + ", less the annular ring"
     for k in g:
         note(k, g[k], gs[k])
     # via sizes of every class against the minimums
@@ -178,23 +204,30 @@ def load(board, router_json=None):
             problems.append(f"class {n}: track {c['width']} below the minimum {g['min_track']}")
     for k in ("pref_clearance", "priority", "critical", "pair_max_skew"):
         note(f"router {k}", prefs[k], os.path.relpath(rj))
-    return {"classes": classes, "patterns": patterns, "global": g, "prefs": prefs, "sources": src,
+    return {"classes": classes, "class_min": class_min, "nets": {}, "global": g, "prefs": prefs, "sources": src,
             "ignored": ignored, "problems": problems}
 
 
-def net_class(rules, net):
-    return rules["patterns"].get(net, "Default")
+def assign_nets(rules, found):
+    """found: {net: (class names, most important first; {width, clearance, ...} as KiCad resolved them)}. The minimums a
+    rule file sets for a class count for every net that has the class."""
+    for net, (names, vals) in found.items():
+        vals = dict(vals)
+        for c in names:
+            for k, lo in rules["class_min"].get(c, {}).items():
+                vals[k] = max(vals[k], lo)
+        rules["nets"][net] = dict(vals, names=names)
 
 
-def pairs(rules, names):
-    """KiCad's diff-pair naming: (P, N) per pair, the class of the P net gives width and gap"""
-    out = []
+def net_rule(rules, net):
+    """widths, clearance and via of a net, and `names`: its classes, most important first"""
+    return rules["nets"].get(net) or dict(rules["classes"]["Default"], names=["Default"])
+
+
+def pairs(names):
+    """KiCad's diff-pair naming: (P, N) per pair"""
     s = set(names)
-    for n in sorted(names):
-        m = pair_partner(n, s)
-        if m:
-            out.append((n, m))
-    return out
+    return [(n, m) for n in sorted(names) for m in [pair_partner(n, s)] if m]
 
 
 def report(rules, pairs_found=()):

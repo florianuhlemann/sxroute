@@ -37,13 +37,16 @@ def main():
     a = ap.parse_args()
     a.bin, a.router_json = PR.find_bin(a.bin), PR.find_router_json(a.inp, a.router_json)
     base, out0 = json.load(open(a.inp)), json.load(open(a.out))
-    vr = json.load(open(a.router_json)).get("variants", {})
-    V.W.update(vr.get("score", {}))
+    if out0.get("swaps"):
+        raise SystemExit("this routing has swapped pins: the last pass would connect them by the old netlist. Route again "
+                         "after the schematic follows the swap")
+    vr = PR.load_prefs(a.router_json)[0]["variants"]
+    V.W.update(vr["score"])
     V.DIRECT[:] = vr.get("direct", [])
     spec = {base["nets"][p["p"]]["name"]: p["max_skew"] for p in base.get("pairs", [])}
 
     def total(o):
-        s, parts = V.score(o, spec)
+        s, parts = V.score(o, spec, base["layers"][-1])
         c, bad = V.direct_cost(base, o)
         return s + c, dict(parts, direct=bad)
     jobs = [(v, b, nc) for v in (1.5, 2.5) for b in (1.0, 1.25, 1.5) for nc in (1.5, 2.5)]
@@ -58,7 +61,7 @@ def main():
     s0, p0 = total(out0)
     print(f"start: score {s0:.1f} {p0}")
     best = (s0, out0, None, "")
-    with cf.ThreadPoolExecutor(6) as ex:
+    with cf.ThreadPoolExecutor(min(6, os.cpu_count() or 2)) as ex:       # about 1 GB each
         for j, o, log in ex.map(one, jobs):
             if o is None:
                 print(j, "failed", log)

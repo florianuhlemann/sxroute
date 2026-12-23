@@ -620,8 +620,93 @@ def check_refine(o1, e1, o0, e0):
     return good, summary(o1) + f" A {ln(o1, 'A'):.1f} mm", f"A {ln(o0, 'A'):.1f} mm"
 
 
+# ------------------------------------------------------------------ holes, start, input checks
+
+def hole_case():
+    # nets of five pads each on a tight board, a quarter of the pads plated through; holes need 0.5 mm between them
+    r = random.Random(6)
+    spots = [(1 + 1.2 * i, 1 + 1.2 * j) for i in range(9) for j in range(7)]
+    r.shuffle(spots)
+    pads = [pad(k % 5, x, y, 0.45, 0.45, shape="circle", drill=0.6) if r.random() < 0.25 else
+            pad(k % 5, x, y, 0.25, 0.25, layers=[r.randrange(2)]) for k, (x, y) in enumerate(spots[:30])]
+    return board([dict(net(f"N{k}", 1), width=0.2, clearance=0.15) for k in range(5)], pads, w=12.0, h=9.4, layers=["F.Cu", "B.Cu"],
+                 via={"dia": 0.6, "drill": 0.3, "cost": 0.4}, hole_clearance=0.5, hole_copper=0.25)
+
+
+def check_holes(o1, e1, o0, e0):
+    def close(o):
+        return sum(math.dist((v["x"], v["y"]), (p["x"], p["y"])) - 0.15 - 0.3 < 0.5 - 1e-4
+                   for v in o["vias"] for p in hole_case()["pads"] if p.get("drill"))
+    good = close(o1) == 0 and close(o0) > 0 and not o1["unrouted"] and o1["conflicts"] == 0 and o1["vias"]
+    return good, summary(o1) + f" too close {close(o1)}", summary(o0) + f" too close {close(o0)}"
+
+
+def bare_hole_case():
+    # a bare 1 mm hole just beside the straight way
+    return board([net("A", 1)], [pad(0, 1, 3), pad(0, 9, 3), pad(-1, 5, 3.75, 0.5, 0.5, shape="circle", drill=1.0)], hole_copper=0.5)
+
+
+def check_bare_hole(o1, e1, o0, e0):
+    def gap(o):
+        return min(d_pt_seg((5, 3.75), g["a"], g["b"]) - 0.5 - g["width"] / 2 for g in o["segments"])
+    good = gap(o1) >= 0.5 - 1e-4 > gap(o0) and not o1["unrouted"]
+    return good, summary(o1) + f" gap {gap(o1):.2f}", summary(o0) + f" gap {gap(o0):.2f}"
+
+
+def start_fanout_case():
+    # the finished routing, fan-out copper included, goes in again as `start`
+    d = fanout_case()
+    o, _ = run(d)
+    ix, li = {n["name"]: i for i, n in enumerate(d["nets"])}, {n: i for i, n in enumerate(d["layers"])}
+    st = {"segments": [dict(g, net=ix[g["net"]], layer=li[g["layer"]]) for g in o["segments"]], "vias": [dict(v, net=ix[v["net"]]) for v in o["vias"]]}
+    return d, {"start": st}, {}
+
+
+def check_start_fanout(o1, e1, o0, e0):
+    k1, k0 = (sum(v["net"] == "GND" for v in o["vias"]) for o in (o1, o0))
+    return k1 == k0 == 2 and not o1["unrouted"], summary(o1) + f" GND vias {k1}", summary(o0) + f" GND vias {k0}"
+
+
+def check_open_pair(o1, e1, o0, e0):
+    p, q = o1["pairs"][0], o0["pairs"][0]
+    good = p["skew"] is None and o1["stats"]["hopeless"] == len(o1["unrouted"]) > 0 and q["skew"] <= 0.15 and o0["stats"]["hopeless"] == 0
+    return good, summary(o1) + f" skew {p['skew']}", summary(o0) + f" skew {q['skew']:.3f}"
+
+
+BAD_INPUT = {                       # change -> word the message must have
+    "grid": ({"grid": 0}, "grid"), "outline": ({"outline": [10, 6, 0, 0]}, "outline"), "layers": ({"layers": []}, "layers"),
+    "pad net": ({"pads": [pad(9, 1, 1)]}, "pad 0"), "pair": ({"pairs": [{"p": 0, "n": 7, "gap": 0.2, "ends_p": [0, 1], "ends_n": [2, 3]}]}, "pairs"),
+    "start": ({"start": {"segments": [{"net": 0, "layer": 9, "width": 0.2, "a": [1, 1], "b": [2, 1]}], "vias": []}}, "start"),
+    "direct": ({"direct": [{"a": 0, "b": 99, "max": 5}]}, "direct"), "direction": ({"layer_dir": ["x"]}, "layer_dir"),
+}
+
+
+def check_bad_input():
+    d = two_channels()
+    wrong = []
+    for name, (change, word) in BAD_INPUT.items():
+        o, e = run(d, **change)
+        if o.get("_rc") != 2 or word not in e or "panicked" in e:
+            wrong.append(name)
+    r = subprocess.run([BIN], input="{", capture_output=True, text=True)
+    if r.returncode != 2 or "JSON" not in r.stderr:
+        wrong.append("broken JSON")
+    o, e = run(d, itterations=3)
+    if "_rc" in o or "itterations" not in e:
+        wrong.append("typo not named")
+    return not wrong, f"{len(BAD_INPUT) + 2} inputs, wrong {wrong}", "exit 0 on good input"
+
+
 def cases():
     return [
+        ("holes", lambda: (hole_case(), {}, {"pads": [dict(p, drill=0) for p in hole_case()["pads"]]}), check_holes,
+         "vias keep hole_clearance from plated holes, also in their own net; control without `drill`: too close"),
+        ("bare-hole", lambda: (bare_hole_case(), {}, {"hole_copper": 0}), check_bare_hole,
+         "tracks keep hole_copper from a bare hole; control: only the net clearance"),
+        ("start-fanout", start_fanout_case, check_start_fanout, "a routing with fan-out vias as `start`: none doubled"),
+        ("open-pair", lambda: (dict(pair_case(), pads=pair_case()["pads"] + [wall(4.5, 0, 5.5, 8.0)]), {}, pair_case()), check_open_pair,
+         "pair cut off by a wall: skew null, pads counted as hopeless; control without the wall: matched"),
+        ("bad-input", None, None, "exit 2 and a message that names the field, never a panic; unknown fields are named"),
         ("refine", lambda: (refine_case(), {}, {"refine": False}), check_refine,
          "last pass: A's leftover detour goes, B stays; control keeps the detour"),
         ("pathfinder", lambda: (two_channels(), dict(OFF, pathfinder=True), OFF), check_basic("pathfinder"), "all pads routed, 0 conflicts"),
@@ -672,6 +757,8 @@ def cases():
 
 def one(case):
     name, make, chk, crit = case
+    if name == "bad-input":
+        return name, crit, check_bad_input(), ""
     if name == "roundtrip":
         d, fx = roundtrip_inputs()
         o1, e1 = run(dict(d, fixed=fx))
@@ -687,14 +774,19 @@ def one(case):
         return name, crit, (False, summary(o1) + f" ({ex!r})", summary(o0)), e1
 
 
-ok_all = True
-print(f"{'case':12} {'feature on':52} {'control':36} result")
-with concurrent.futures.ThreadPoolExecutor(4) as ex:
-    results = list(ex.map(one, [c for c in cases() if not ONLY or c[0] in ONLY]))
-for name, crit, (good, s1, s0), e1 in results:
-    ok_all &= bool(good)
-    print(f"{name:12} {s1:52} {s0:36} {'PASS' if good else 'FAIL'}  ({crit})")
-    for line in e1.splitlines():
-        if line.startswith(("ripped", "pair")):
-            print("             ", line)
-sys.exit(0 if ok_all else 1)
+def main():
+    ok_all = True
+    print(f"{'case':12} {'feature on':52} {'control':36} result")
+    with concurrent.futures.ThreadPoolExecutor(4) as ex:
+        results = list(ex.map(one, [c for c in cases() if not ONLY or c[0] in ONLY]))
+    for name, crit, (good, s1, s0), e1 in results:
+        ok_all &= bool(good)
+        print(f"{name:12} {s1:52} {s0:36} {'PASS' if good else 'FAIL'}  ({crit})")
+        for line in e1.splitlines():
+            if line.startswith(("ripped", "pair")):
+                print("             ", line)
+    sys.exit(0 if ok_all else 1)
+
+
+if __name__ == "__main__":
+    main()

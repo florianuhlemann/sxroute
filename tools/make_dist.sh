@@ -7,17 +7,18 @@ VER=$(grep -m1 '^version' "$R/router/Cargo.toml" | cut -d'"' -f2)
 OUT="$R/build/dist"
 PKG="$OUT/sxroute-$VER"
 rm -rf "$PKG" "$OUT/sxroute-$VER.zip"
-mkdir -p "$PKG/router/src" "$PKG/router/tests" "$PKG/kicad" "$PKG/bench" "$PKG/tools" "$PKG/bin"
-cp "$R/router/Cargo.toml" "$R/router/Cargo.lock" "$PKG/router/"
-cp "$R/router/src/main.rs" "$PKG/router/src/"
+mkdir -p "$PKG/router/src" "$PKG/router/tests" "$PKG/kicad/tests" "$PKG/bench" "$PKG/tools" "$PKG/bin"
+cp "$R/router/Cargo.toml" "$R/router/Cargo.lock" "$R/router/rustfmt.toml" "$PKG/router/"
+cp "$R"/router/src/*.rs "$PKG/router/src/"
 cp "$R"/router/tests/*.py "$PKG/router/tests/"
 cp "$R"/kicad/*.py "$R/kicad/router.default.json" "$PKG/kicad/"
+cp "$R"/kicad/tests/*.py "$PKG/kicad/tests/"
 cp "$R"/bench/*.py "$PKG/bench/"
 cp "$R/tools/make_dist.sh" "$PKG/tools/"
-cp "$R/README.md" "$R/CHANGELOG.md" "$PKG/"
+cp "$R/README.md" "$R/CHANGELOG.md" "$R/LICENSE" "$PKG/"
 # build paths out of the binary (panic messages would carry the home directory)
-(cd "$R/router" && RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo build --release --target-dir "$R/build/dist-target" >/dev/null 2>&1)
-cp "$R/build/dist-target/release/sxroute" "$PKG/bin/sxroute-$(uname -s | tr 'A-Z' 'a-z')-$(uname -m)"
+(cd "$R/router" && RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo build --release --locked --quiet --target-dir "$R/build/dist-target")
+cp "$R/build/dist-target/release/sxroute" "$PKG/bin/sxroute-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
 # no home directory or user name in the package, text files and binary
 if grep -rlaF -e "$HOME" -e "$(id -un)" "$PKG"; then echo "personal data found above, not packed"; exit 1; fi
 (cd "$OUT" && zip -qr "sxroute-$VER.zip" "sxroute-$VER")

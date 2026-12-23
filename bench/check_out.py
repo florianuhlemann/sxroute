@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Independent check of a router result (own geometry, not the router's): clearance between copper of different nets
-(new and fixed tracks, vias, pads, kept zones), hole to hole, board edge, and that every net not reported open is one piece.
+(new and fixed tracks, vias, pads at any angle, kept zones), hole to hole (vias and pad holes, also within one net), copper
+to pad holes, board edge, and that every net not reported open is one piece.
 usage: check_out.py <in.json> <out.json>"""
 import json
 import math
@@ -26,9 +27,11 @@ npad = len(items)
 for p in d["pads"]:
     ls = set(p.get("layers") or range(NL))
     if p["shape"] == "circle":
-        items.append(("p", p["net"], ls, ([p["x"], p["y"]],) * 2, p["hw"], 0))
+        items.append(("p", p["net"], ls, ([p["x"], p["y"]],) * 2, p["hw"], p.get("drill", 0)))
     else:
-        items.append(("r", p["net"], ls, (p["x"] - p["hw"], p["y"] - p["hh"], p["x"] + p["hw"], p["y"] + p["hh"]), 0, 0))
+        hw, hh, ux, uy = p.get("axis") or (p["hw"], p["hh"], 1.0, 0.0)
+        c = [(p["x"] + a * hw * ux - b * hh * uy, p["y"] + a * hw * uy + b * hh * ux) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        items.append(("r", p["net"], ls, c, 0, p.get("drill", 0)))
 
 
 def ps(p, a, b):
@@ -45,32 +48,41 @@ def ss(a, b, c, e):
     return min(ps(a, c, e), ps(b, c, e), ps(c, a, b), ps(e, a, b))
 
 
-def rect(r):
-    c = [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])]
-    return [(c[i], c[(i + 1) % 4]) for i in range(4)]
+def inside(p, poly):
+    c = False
+    for i in range(len(poly)):
+        a, b = poly[i], poly[i - 1]
+        if (a[1] > p[1]) != (b[1] > p[1]) and p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]):
+            c = not c
+    return c
+
+
+def sides(c):
+    return [(c[i - 1], c[i]) for i in range(len(c))]
+
+
+def centre(a):
+    return [sum(p[k] for p in a[3]) / len(a[3]) for k in (0, 1)]
 
 
 def dist(a, b):
     if a[0] == b[0] == "r":
-        p, q = a[3], b[3]
-        return math.hypot(max(p[0] - q[2], q[0] - p[2], 0), max(p[1] - q[3], q[1] - p[3], 0))
+        if inside(a[3][0], b[3]) or inside(b[3][0], a[3]):
+            return 0.0
+        return min(ss(*e, *f) for e in sides(a[3]) for f in sides(b[3]))
     if a[0] == "r":
         a, b = b, a
     if b[0] == "r":
-        r, (p, q) = b[3], a[3]
-        if r[0] <= p[0] <= r[2] and r[1] <= p[1] <= r[3] or r[0] <= q[0] <= r[2] and r[1] <= q[1] <= r[3]:
+        if inside(a[3][0], b[3]) or inside(a[3][1], b[3]):
             return -a[4]
-        return min(ss(p, q, *e) for e in rect(r)) - a[4]
+        return min(ss(*a[3], *e) for e in sides(b[3])) - a[4]
     return ss(*a[3], *b[3]) - a[4] - b[4]
 
 
 def bb(x, m):
-    if x[0] == "r":
-        r = x[3]
-    else:
-        (a, b) = x[3]
-        r = (min(a[0], b[0]) - x[4], min(a[1], b[1]) - x[4], max(a[0], b[0]) + x[4], max(a[1], b[1]) + x[4])
-    return r[0] - m, r[1] - m, r[2] + m, r[3] + m
+    xs, ys = [p[0] for p in x[3]], [p[1] for p in x[3]]
+    m += x[4]
+    return min(xs) - m, min(ys) - m, max(xs) + m, max(ys) + m
 
 
 grid = defaultdict(list)
@@ -97,7 +109,13 @@ for cell in grid.values():
             if (j, i) in seen or (a[0] in "fpr" and b[0] in "fpr" and a[1] != b[1]):
                 continue
             seen.add((j, i))
-            if a[1] == b[1]:
+            # holes: two drills, and copper of another net beside a drill
+            if a[5] and b[5] and math.dist(centre(a), centre(b)) - a[5] / 2 - b[5] / 2 < d["hole_clearance"] - 1.1e-4:
+                holes.append((a[1], b[1]))
+            for h, t in ((a, b), (b, a)):
+                if h[0] in "pr" and h[5] and t[0] == "s" and h[1] != t[1] and ps(centre(h), *t[3]) - t[4] - h[5] / 2 < d.get("hole_copper", 0) - 1.1e-4:
+                    holes.append((h[1], t[1]))
+            if a[1] == b[1] and a[1] >= 0:
                 if a[2] & b[2] and dist(a, b) <= 1e-6:
                     par[find(i)] = find(j)
                 continue
@@ -105,19 +123,8 @@ for cell in grid.values():
                 need = max(clr[a[1]] if a[1] >= 0 else 0, clr[b[1]] if b[1] >= 0 else 0)
                 if dist(a, b) < need - 1.1e-4:
                     bad.append((round(dist(a, b), 4), need, a[:4], b[:4]))
-            if a[5] and b[5] and math.dist(a[3][0], b[3][0]) - a[5] / 2 - b[5] / 2 < d["hole_clearance"] - 1.1e-4:
-                holes.append((a[1], b[1]))
 x0, y0, x1, y1 = d["outline"]
 edge = sum(1 for a in items if a[0] == "s" for p in a[3] if min(p[0] - x0, x1 - p[0], p[1] - y0, y1 - p[1]) - a[4] < d["edge_clearance"] - 1e-4)
-
-
-def inside(p, poly):
-    c = False
-    for i in range(len(poly)):
-        a, b = poly[i], poly[i - 1]
-        if (a[1] > p[1]) != (b[1] > p[1]) and p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]):
-            c = not c
-    return c
 
 
 zone = 0

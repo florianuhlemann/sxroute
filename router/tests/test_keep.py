@@ -19,8 +19,7 @@ import sys
 import pcbnew
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ADAPTER = next(p for p in (os.path.join(HERE, "..", "..", "board_route.py"), os.path.join(HERE, "..", "..", "kicad", "board_route.py"))
-               if os.path.exists(p))
+ADAPTER = os.path.join(HERE, "..", "..", "kicad", "board_route.py")
 
 
 def blocks(path, locked_only=True):

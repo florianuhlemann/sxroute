@@ -9,8 +9,7 @@ What varies:
 Every result gets a copper fingerprint; a variant whose copper is more than SIMILAR alike an elite one is a
 duplicate and does not take an elite place. Scoring is the board score below (lower is better).
 
-Weight ranges, score weights and the duplicate threshold come from router.json ("variants"); the values
-below are only the fallback when that file has no such block.
+Weight ranges, score weights and the duplicate threshold come from router.json ("variants") over the shipped defaults.
 
 usage: variants.py <router input .json> <out dir> [--gens 5] [--pop 16] [--elite 6] [--workers 8] [--seed 1]
                    [--router-json router.json]
@@ -22,14 +21,17 @@ import math
 import os
 import random
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import project_rules as PR  # noqa: E402
+
 SIMILAR = 0.85                      # Jaccard similarity of the copper above which two results count as the same
 RANGES = {                          # weight: (default, low, high)
     "via_cost": (1.5, 0.8, 3.0),
-    "layer_b": (1.0, 1.0, 1.6),     # cost factor of B.Cu, the ground plane
+    "layer_b": (1.0, 1.0, 1.6),     # cost factor of the last routed layer (the ground pour)
     "bend45": (0.15, 0.08, 0.3),
     "bend90": (0.6, 0.3, 1.2),
     "near_cost": (2.0, 0.8, 3.5),
@@ -81,9 +83,9 @@ def coupling(out, p, n):
     return cpl / tot if tot else 0.0
 
 
-def bcu_runs(out):
-    """B.Cu signal length and the longest connected B.Cu run (the longest slot cut into the ground plane)"""
-    segs = [s for s in out["segments"] if s["layer"] == "B.Cu"]
+def bcu_runs(out, bottom):
+    """signal length on the bottom layer and its longest connected run (the longest slot cut into the ground plane)"""
+    segs = [s for s in out["segments"] if s["layer"] == bottom]
     key = lambda p: (round(p[0], 3), round(p[1], 3))
     parent = list(range(len(segs)))
 
@@ -178,8 +180,8 @@ def similarity(a, b):
     return len(a & b) / max(1, len(a | b))
 
 
-def score(out, pairs_spec):
-    bl, br = bcu_runs(out)
+def score(out, pairs_spec, bottom):
+    bl, br = bcu_runs(out, bottom)
     parts = {"open": len(out["unrouted"]), "conflict": out["conflicts"], "length": out["length"], "via": len(out["vias"]),
              "pieces": len(out["segments"]), "bcu": bl, "bcu_run": br, "skew": 0, "uncoupled": 0.0}
     for pr in out.get("pairs", []):
@@ -204,14 +206,15 @@ def run_one(binary, base, var, timeout):
     t0 = time.time()
     try:
         r = subprocess.run([binary], input=json.dumps(d), capture_output=True, text=True, timeout=timeout)
-        out = json.loads(r.stdout)
-    except (subprocess.TimeoutExpired, json.JSONDecodeError):
-        return var, None, time.time() - t0
-    return var, out, time.time() - t0
+    except subprocess.TimeoutExpired:
+        return var, None, f"over {timeout:.0f} s", time.time() - t0
+    if r.returncode:
+        return var, None, r.stderr.strip()[-400:] or f"exit code {r.returncode}", time.time() - t0
+    return var, json.loads(r.stdout), "", time.time() - t0
 
 
 def guided_order(base, out, rng):
-    """nets with trouble first (most trouble first), the rest by priority, random within a class"""
+    """net order: nets with trouble first (most trouble first), the rest by priority, random within a class"""
     names = [n["name"] for n in base["nets"]]
     tr = dict(out.get("trouble", []))
     idx = [i for i, n in enumerate(base["nets"]) if n.get("route", True)]
@@ -240,18 +243,15 @@ def main():
     ap.add_argument("--timeout", type=float, default=240)
     ap.add_argument("--router-json", default=None, help="default: router.json next to the input, else the shipped defaults")
     a = ap.parse_args()
-    import sys
-    sys.path.insert(0, HERE)
-    import project_rules as PR
     a.bin = PR.find_bin(a.bin)
     a.router_json = PR.find_router_json(a.inp, a.router_json)
     global SIMILAR
-    vcfg = json.load(open(a.router_json)).get("variants", {})
-    RANGES.update({k: tuple(v) for k, v in vcfg.get("ranges", {}).items()})
-    W.update(vcfg.get("score", {}))
-    SIMILAR = vcfg.get("similar", SIMILAR)
+    vcfg = PR.load_prefs(a.router_json)[0]["variants"]
+    RANGES.update({k: tuple(v) for k, v in vcfg["ranges"].items()})
+    W.update(vcfg["score"])
+    SIMILAR = vcfg["similar"]
     DIRECT.extend(vcfg.get("direct", []))
-    print(f"variant settings from {a.router_json if vcfg else 'built-in defaults'}: {len(RANGES)} weights, "
+    print(f"variant settings from {a.router_json}: {len(RANGES)} weights, "
           f"duplicate above {SIMILAR:.2f}", flush=True)
     os.makedirs(a.outdir, exist_ok=True)
     base = json.load(open(a.inp))
@@ -278,13 +278,13 @@ def main():
             results = list(ex.map(lambda v: run_one(a.bin, base, v, a.timeout), pop))
         cands = list(elites)
         dup = failed = 0
-        for var, out, dt in results:
+        for var, out, why, dt in results:
             seen += 1
             if out is None:
                 failed += 1
-                log.write(json.dumps({"var": var, "failed": True, "seconds": dt}) + "\n")
+                log.write(json.dumps({"var": var, "failed": True, "why": why, "seconds": dt}) + "\n")
                 continue
-            sc, parts = score(out, pairs_spec)
+            sc, parts = score(out, pairs_spec, base["layers"][-1])
             dc, parts["direct"] = direct_cost(base, out)
             sc += dc
             fp = fingerprint(out)
@@ -302,6 +302,8 @@ def main():
                 break
         elites = new
         log.flush()
+        if not elites:
+            sys.exit(f"all {len(results)} variants failed, the last one: {results[-1][2]}")
         best = elites[0]
         print(f"gen {gen}: {len(results)} variants ({failed} failed, {dup} duplicates), best {best[0]:.1f} "
               f"(open {best[1]['open']}, len {best[1]['length']:.0f}, vias {best[1]['via']}, B.Cu {best[1]['bcu']:.0f} mm, "

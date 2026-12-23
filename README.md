@@ -13,8 +13,8 @@ It is a grid router written in Rust, with a small Python adapter that runs insid
 - **Fixed copper stays.** Locked tracks and vias (or all, by net class, by list) stay byte for byte as they are. They
   are obstacles for other nets and part of their own net's tree.
 - **Kept copper zones** on routed layers, polygon rule areas (also those inside footprints), pads at any angle.
-- **Large boards.** Searches run on all cores, in groups that do not depend on the number of threads: the same input
-  gives the same board on every machine. Memory is estimated first and kept under a limit.
+- **Large boards.** Up to `batch` nets (default 4) are searched at the same time, in the last pass one per core. The
+  number of threads never changes the result: the same input gives the same board on every machine. Memory is estimated first and kept under a limit.
 - **Optional, off by default:** preferred direction per layer, fan-out vias for plane nets, bus bundles, a limit on
   broadside coupling, length rules, pin swapping.
 - **Last pass.** When everything is routed, each net is taken out alone and routed again with all other copper fixed.
@@ -23,7 +23,9 @@ It is a grid router written in Rust, with a small Python adapter that runs insid
 - **Pull-tight** on the finished copper: corners are cut where that stays legal.
 - **Differential pairs**, found from KiCad's naming convention (`…P`/`…N` or `…+`/`…-`). They are routed coupled at
   the gap from the net class and length-matched with 45° bumps to the skew you allow.
-- **Vias** are through vias, sized per net class. Hole-to-hole and hole-to-copper rules are checked.
+- **Vias** are through vias, sized per net class. Hole-to-hole (also to the holes of pads) and hole-to-copper rules are
+  checked.
+- **Any board outline**: notches, slots, cut-outs and rounded corners. Drawings and text on copper layers are obstacles.
 - **Any number of copper layers.** Inner layers that carry a board-wide zone count as planes and stay unrouted.
 - **Generous clearance as a preference.** Copper closer than `pref_clearance` (but not closer than the rule) costs
   extra.
@@ -36,15 +38,17 @@ All design rules come from your KiCad project. Nothing is typed in twice.
 
 | Path | What |
 |---|---|
-| `router/` | the router (Rust), with `tests/run_tests.py` (25 feature tests, each with a negative control) and `tests/test_keep.py` (KiCad round trip of locked copper) |
+| `router/` | the router (Rust), with `tests/run_tests.py` (30 feature tests, with negative controls), `tests/test_adapter.py` (a generated KiCad board through the adapter and DRC) and `tests/test_keep.py` (KiCad round trip of locked copper) |
 | `kicad/board_route.py` | the adapter: board → router input → route → tracks and vias back into the board, zones refilled |
 | `kicad/project_rules.py` | reads the rules from `.kicad_pro` / `.kicad_dru` and your `router.json`, and writes the rule report |
 | `kicad/variants.py` | the variant runner |
 | `kicad/refine.py` | the last pass again on a finished routing, with several cost weightings |
+| `kicad/tests/test_python.py` | tests of rule reader and variant runner, without KiCad |
 | `kicad/router.default.json` | default router preferences; copy it next to your board as `router.json` |
 | `bench/` | `gen_big.py` (synthetic large board), `check_out.py` (geometry check of a result, independent of the router) |
 | `tools/make_dist.sh` | packs sources, adapter, docs and a binary for this machine into `build/dist/sxroute-<version>.zip` |
 | `CHANGELOG.md` | what changed between versions |
+| `docs/` | audit reports (German); not in the package |
 
 ## Requirements
 
@@ -60,7 +64,7 @@ All design rules come from your KiCad project. Nothing is typed in twice.
 
 ```bash
 cd router && cargo build --release && cd ..
-python3 router/tests/run_tests.py router/target/release/sxroute     # 25 feature tests, all should PASS
+python3 router/tests/run_tests.py router/target/release/sxroute     # 30 feature tests, all should PASS
 
 KP=/Applications/KiCad/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3
 cp kicad/router.default.json /path/to/project/router.json             # then adapt it, see below
@@ -97,7 +101,7 @@ Options of `board_route.py`:
 | `--plot` | open connections as SVG, congestion per layer as JSON and PNG, and for every open net who holds its way |
 | `--off pathfinder,ripup,shove,pulltight,pairs` | switch features off (for comparisons) |
 | `--extract-only` | write the router input and the rule report, don't route |
-| `--seed N`, `--retries 3` | start seed, and how many further tries (next seed, another batch size) while pads stay open |
+| `--seed N`, `--retries 3` | start seed, and how many further tries (next seed, another batch size) while pads stay open that another try could connect |
 | `--jobs N` | tries at the same time (default 1). With more, the first clean result wins, so it can differ between runs |
 | `--apply out.json` | write a router output (e.g. a variant) into the board instead of routing |
 
@@ -106,10 +110,11 @@ Options of `board_route.py`:
 | Rule | Source |
 |---|---|
 | track width, clearance, via diameter/drill per net class | `.kicad_pro`, Board Setup → Net Classes |
-| net → class assignment | `.kicad_pro`, net class patterns (exact names or wildcards, as KiCad stores them) |
+| net → class assignment | asked from KiCad itself: patterns with wildcards, direct assignments, several classes on one net |
 | diff-pair width and gap | the net class of the pair (`diff_pair_width`, `diff_pair_gap`) |
 | minimum clearance, edge clearance, hole clearance, hole-to-hole, minimum track/via/drill/annular ring | `.kicad_pro`, Board Setup → Constraints |
-| custom rules | `.kicad_dru`: rules without a condition, and rules with `A.NetClass == '…'` for clearance and track width |
+| custom rules | `.kicad_dru`: rules without a condition, rules with `A.NetClass == '…'` for clearance and track width, and hole to board edge |
+| board outline | the closed outline on `Edge.Cuts` |
 
 For distances, the stricter of Board Setup and the rule file is used. A router that is stricter than DRC never
 causes a DRC error. For via-size minimums the rule file overrides Board Setup, as in KiCad.
@@ -118,7 +123,8 @@ Rules the reader does not understand are listed as "ignored" in the rule report,
 Silkscreen and courtyard rules don't concern routing and are skipped. A net class whose via or track lies below the
 minimums stops the adapter before routing.
 
-`router.json` holds only what KiCad has no field for:
+`router.json` holds only what KiCad has no field for. A key you leave out keeps its default from
+`kicad/router.default.json`; a key the adapter does not know is named in a warning:
 
 | Key | What |
 |---|---|
@@ -171,8 +177,8 @@ python3 kicad/refine.py out/board.in.json out/variants/elite0.out.json out/best.
 $KP kicad/board_route.py board.kicad_pcb out/best.kicad_pcb --apply out/best.out.json
 ```
 
-`refine.py` tries 12 cost weightings in parallel and keeps the best by the same score. The start counts too, so the
-result never scores worse.
+`refine.py` tries 12 cost weightings, up to 6 at the same time, and keeps the best by the same score. The start counts too, so the
+result never scores worse. It refuses a routing with swapped pins.
 
 Two optional keys under `variants` in `router.json`:
 - `score`: the weights of the score.
@@ -182,7 +188,8 @@ Two optional keys under `variants` in `router.json`:
 ## Router input and output (JSON)
 
 Use these formats if you drive `sxroute` without KiCad: it reads JSON on stdin and writes JSON on stdout. All
-lengths are in mm.
+lengths are in mm. Exit code 2 means the input is not usable (the message names the field), 3 that it needs more than
+`mem_limit`. Unknown fields are ignored with a warning.
 
 **Input, main fields**
 
@@ -191,12 +198,13 @@ lengths are in mm.
 | `grid` | grid pitch |
 | `outline` | `[x0, y0, x1, y1]` |
 | `edge_clearance` | copper to board edge |
-| `hole_clearance` | hole to hole |
-| `hole_copper` | hole to copper |
+| `hole_clearance` | hole to hole, also within one net |
+| `hole_copper` | hole to copper of other nets |
 | `layers` | copper layer names, top to bottom |
 | `via` | `{dia, drill, cost}` |
 | `nets[]` | `{name, width, clearance, pref_clearance, priority, route, via_dia, via_drill, critical, shovable}` |
 | `pads[]` | `{net (index, -1 = none), x, y, hw, hh (half sizes), shape: rect/circle, layers: [] = all, width (neck-down)}` |
+| `pads[].drill` | diameter of a round hole in the middle of the pad, 0 = none |
 | `pads[].axis` | `[half length, half width, ux, uy]` for a pad at another angle; `ref` names its part |
 | `keepouts[]` | `{layer (null = all), poly, holes, tracks, vias}`, or a box `x0, y0, x1, y1` |
 | `fixed` | `{segments: [{net, layer, width, a, b}], vias: [{net, x, y, dia, drill, layers}]}`: existing copper that stays |
@@ -207,7 +215,7 @@ lengths are in mm.
 | `broadside` | `{layers: [[i, j]], max_run, cost}` |
 | `lengths[]` | `{net, ends, max_length, reference, ref_ends, tol}` |
 | `swap_groups[]` | `{pads, linked}` (pad indices) |
-| `mem_limit`, `threads`, `batch` | GB; 0 = all cores; nets routed at the same time, default 4 (changes the result) |
+| `mem_limit`, `threads`, `batch` | GB; 0 = one per core, fewer where memory is short; nets negotiated at the same time, default 4 (changes the result, and caps the threads outside the last pass) |
 | `expand_limit`, `corridor_after` | states per search; from how many states on a coarse search leads the way |
 | `pairs[]` | `{p, n, gap, max_skew, ends_p, ends_n}` (net and pad indices) |
 | `iterations`, `seed`, `order` | optional net-index order for round 1 |
@@ -225,29 +233,29 @@ lengths are in mm.
 | `vias[]` | `{net, x, y, dia, drill}` |
 | `unrouted` | `[[net, pad index], …]` |
 | `conflicts`, `length`, `iterations`, `millis` | totals |
-| `pairs[]` | `{p, n, len_p, len_n, skew, bumps}` |
+| `pairs[]` | `{p, n, len_p, len_n, skew, bumps}`; an open member has length −1, `skew` is null then |
 | `unrouted_copper` | open pieces of fixed copper |
 | `fanout_failed`, `bundles`, `broadside`, `lengths`, `swaps`, `layer_dir_share` | results of the optional features |
 | `blocked_by`, `congestion` | with `diagnostics: true` |
-| `stats` | rip-ups, shoves, pull-tight gain |
+| `stats` | rip-ups, shoves, pull-tight gain, times, threads, memory estimate; `hopeless`: open pads closed in by fixed things, which no other seed can connect |
 | `trouble` | per net, how often it was in a conflict |
 
 ## Measurements
 
-Version 0.3.0, Apple silicon, 8 cores, 24 GB, seed 0, one try, default settings:
+Version 0.4.0, Apple silicon, 8 cores, 24 GB, seed 0, one try, default settings:
 
-| Board | Time | Peak memory | Open pads |
+| Board | Time (0.3.0) | Peak memory (0.3.0) | Open pads |
 |---|---|---|---|
-| 86 × 60 mm, 2 layers, 72 routed nets | 10.5 s | 0.63 GB | 0 |
-| same parts, 4 layers | 15.7 s | 0.75 GB | 1 |
-| same parts, 6 layers | 16.6 s | 0.97 GB | 1 |
-| 2 layers with fixed copper | 39.6 s | 0.71 GB | 1 (the adapter's further tries are for this case) |
+| 86 × 60 mm, 2 layers, 72 routed nets | 6.0 s (10.5 s) | 0.98 GB (0.67 GB) | 0 |
+| same parts, 4 layers | 13.7 s (16.8 s) | 1.26 GB (1.02 GB) | 1 |
+| same parts, 6 layers | 21.0 s (25.1 s) | 1.70 GB (1.33 GB) | 1 |
+| 2 layers with fixed copper | 4.5 s (8.3 s) | 0.89 GB (0.59 GB) | 0 |
 
-`bench/check_out.py` finds no clearance, hole or edge fault in these four results, and no open net that the router did
-not report.
+Both versions make exactly the same copper on these four. The time is saved in the last pass, which now uses all cores
+and therefore more memory; `threads` or `mem_limit` keep it lower.
 
 The synthetic 180 × 110 mm board (4 routed layers, 345 nets, 846 pads, BGA) took 73 min and 2.45 GB with version 0.2.0
-on a busy machine, and 22 pads stayed open. It has not been measured with 0.3.0; the last pass adds time.
+on a busy machine, and 22 pads stayed open. It has not been measured since.
 
 ## Limits (know them before you rely on it)
 
@@ -269,6 +277,8 @@ on a busy machine, and 22 pads stayed open. It has not been measured with 0.3.0;
 - The variant runner gives each variant `--timeout` seconds (default 240).
 
 **Geometry**
+- A copper drawing that joins pads of several nets (a net tie) is not an obstacle; the adapter names it.
+- Plated slots: the ring of the pad is taken to cover the hole-to-copper rule.
 - Octilinear only: no arcs, no any-angle tracks.
 - Length matching uses 45° bumps on straight pieces. It lengthens, it never shortens: a `max_length` that is missed is
   reported.
@@ -282,3 +292,7 @@ on a busy machine, and 22 pads stayed open. It has not been measured with 0.3.0;
 **Your responsibility**
 - The result is a proposal. Check it in KiCad: DRC, connectivity, critical loops and return paths. The router knows
   geometry and rules, not your circuit.
+
+## License
+
+MIT, see `LICENSE`.

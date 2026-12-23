@@ -1,5 +1,36 @@
 # Changelog — sxroute
 
+## 0.4.0 — 2026-12-23
+
+From the audit of 0.3.0 (`docs/audit-0.3.0.md`).
+
+**Fixed, results on real boards could be wrong**
+- Net classes come from KiCad itself. Wildcard patterns, direct assignments and several classes on one net were ignored
+  before: such nets got the Default width.
+- Board outline with notches, cut-outs, slots and rounded corners, for any line width. Before, only its bounding box
+  counted.
+- Copper keeps its distance from bare holes, and vias from the holes of pads, also in their own net.
+- Drawings and text on copper layers are obstacles.
+- `physical_hole_clearance` to the board edge is applied, not only listed.
+
+**Fixed, crashes and misleading output**
+- A pair member with a single pad, a `router.json` with only some keys, a variant run in which every variant fails.
+- `start` after fan-out no longer doubles the fan-out vias.
+- The router checks its input: exit code 2 and a message that names the field instead of a panic. Unknown fields and
+  unknown `router.json` keys are named in a warning.
+- `pairs[].skew` is null while a member is open (was 0).
+
+**Faster**, same copper: the last pass uses all cores and skips nets nothing has changed for; the flood fill uses bit
+marks. 16 to 46 % less time on the test boards, 24 to 51 % more memory.
+- No further tries when every open pad is closed in by fixed things.
+
+**Changed**
+- `sxroute --version`, `--help`.
+- Removed: `--keep-locked` (use `--keep locked`) and the input fields `ripup_k`, `shove_steps`, `pf_cap`,
+  `window_margin`, `fixed_margin`, `h_weight`, `nets[].root`, which nothing set.
+- The router source is split into modules. New tests: 5 router cases (30 in all), Rust unit tests, Python tests, a
+  generated KiCad board. CI, LICENSE.
+
 ## 0.3.0 — 2026-12-23
 
 - **Last pass** (`refine`, on by default): every net alone on a more direct way, everything else fixed, until nothing

@@ -1,9 +1,10 @@
 [package]
 name = "sxroute"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Grid A* PCB autorouter with negotiated congestion (PathFinder), push-and-shove and pull-tight"
 license = "MIT"
+rust-version = "1.80"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
