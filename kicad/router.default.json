@@ -1,0 +1,95 @@
+{
+  "_about": "Router preferences that KiCad has no field for. Every design rule (track widths, clearances, vias, diff-pair width/gap, minimums) is read from the board's .kicad_pro and .kicad_dru (project_rules.py). Copy this file next to your .kicad_pcb as router.json and adapt it.",
+  "pref_clearance": 0.3,
+  "_pref_clearance": "generous clearance: copper closer than this (but not closer than the rule) costs extra; never a rule",
+  "priority": {
+    "Default": 1
+  },
+  "_priority": "routing order between net classes (higher first, random within a class); classes not listed get 1. Example: {\"Power\": 8, \"USB\": 7, \"Default\": 1}",
+  "critical": [],
+  "_critical": "net classes that are shoved rather than ripped up when in the way, e.g. power classes",
+  "pair_max_skew": 0.15,
+  "_pair_max_skew": "length difference allowed within a differential pair (mm); pairs are found by KiCad's naming (..P/..N or ..+/..-)",
+  "unrouted_nets": [
+    "GND"
+  ],
+  "_unrouted_nets": "nets left to the copper pours (not routed), typically GND",
+  "route_layers": "auto",
+  "_route_layers": "'auto': outer layers plus inner layers without a board-covering zone (planes stay unrouted); or a list such as [\"F.Cu\", \"B.Cu\"]",
+  "plane_cover": 0.8,
+  "_plane_cover": "share of the board a zone must cover for its inner layer to count as a plane",
+  "zone_policy": {
+    "default": "auto"
+  },
+  "_zone_policy": "copper zones on routed layers: 'keep' (stays whole; foreign tracks keep clearance from its fill; pads of its net inside count as connected) or 'yield' (may be cut, refilled afterwards). 'auto': zones of unrouted_nets (GND) and zones without a net yield, all others are kept. Per zone name or net: {\"default\": \"auto\", \"+5V\": \"keep\", \"GND_TOP\": \"yield\"}",
+  "mem_limit": 8,
+  "expand_limit": 6000000,
+  "_mem_limit": "GB; the router refuses to start when its memory estimate is above it, and keeps its raster cache below it",
+  "layer_dir": {},
+  "_layer_dir": "preferred direction per routed layer, e.g. {\"In2.Cu\": \"h\", \"In3.Cu\": \"v\"}; a step against it costs dir_cost per mm extra, a 45-degree step half",
+  "dir_cost": 1.0,
+  "fanout": {
+    "nets": [],
+    "max": 1.5,
+    "vias": []
+  },
+  "_fanout": "every SMD pad of these nets (e.g. [\"GND\", \"+3V3\"]) gets a via on a stub of at most `max` mm before signal routing; `vias`: smaller sizes [[dia, drill], ...] tried where the class via does not fit (drills under the project minimum or 0.3 mm are dropped). Empty nets: off",
+  "bundles": [],
+  "_bundles": "buses routed as a unit: \"auto\" groups by name (at least 4 of CPU_A0, CPU_A1, ... / SD_DQ0 ...), or a list: [{\"nets\": [\"CPU_A*\"], \"gap\": 0.15, \"order\": \"auto\"}] (names or patterns with *; order auto: along the source part's pins, fixed: as listed; gap: default the class clearance). []: off",
+  "lengths": [],
+  "_lengths": "length rules outside differential pairs, measured pad to pad: [{\"ends\": [\"U1.5\", \"U3.2\"], \"max_length\": 60}, {\"ends\": [\"U1.6\", \"U3.4\"], \"ref_ends\": [\"U1.5\", \"U3.2\"], \"tol\": 25}]. Too short against the reference: 45-degree bumps; a maximum is only checked and reported",
+  "swap_groups": [],
+  "_swap_groups": "pins whose nets may trade places: [{\"pads\": [\"U7.2\", \"U7.5\"], \"linked\": [[\"U7.3\", \"U7.6\"]]}] (linked: the other side of a switch, exchanged the same way). The result is <out>.swaps.csv; the netlist is never changed",
+  "broadside": null,
+  "_broadside": "facing signal layers, e.g. {\"layers\": [[\"In2.Cu\", \"In3.Cu\"]], \"max_run\": 10, \"cost\": 2}: running on top of a foreign track costs extra, a run longer than max_run (mm) is not allowed (the net stays open instead). null: off",
+  "grid": 0.05,
+  "iterations": 40,
+  "via_cost": 1.5,
+  "variants": {
+    "similar": 0.85,
+    "ranges": {
+      "via_cost": [
+        1.5,
+        0.8,
+        3.0
+      ],
+      "layer_b": [
+        1.0,
+        1.0,
+        1.6
+      ],
+      "bend45": [
+        0.15,
+        0.08,
+        0.3
+      ],
+      "bend90": [
+        0.6,
+        0.3,
+        1.2
+      ],
+      "near_cost": [
+        2.0,
+        0.8,
+        3.5
+      ],
+      "pair_weight": [
+        1.5,
+        0.8,
+        2.5
+      ]
+    },
+    "_ranges": "weight: [default, low, high]",
+    "score": {
+      "open": 1000,
+      "conflict": 300,
+      "length": 0.05,
+      "via": 0.5,
+      "pieces": 0.05,
+      "bcu": 0.05,
+      "bcu_run": 0.3,
+      "skew": 300,
+      "uncoupled": 20
+    }
+  }
+}

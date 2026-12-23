@@ -1,0 +1,15 @@
+[package]
+name = "sxroute"
+version = "0.3.0"
+edition = "2021"
+description = "Grid A* PCB autorouter with negotiated congestion (PathFinder), push-and-shove and pull-tight"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
