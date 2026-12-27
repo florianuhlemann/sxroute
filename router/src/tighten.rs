@@ -310,13 +310,95 @@ impl Router {
         removed
     }
 
+    /// Bits no longer than the copper is wide, where a branch meets its trunk: the search saves the price of a right angle
+    /// with a tiny 45-degree step whose two ends both lie in the trunk's copper. The branch goes straight to the
+    /// trunk's centre line instead. A bit that nothing needs (both ends joined by other copper) goes as well.
+    pub(crate) fn clean_taps(&self, routes: &mut [Route], only: Option<usize>) -> usize {
+        let mut cleaned = 0;
+        for n in (0..routes.len()).filter(|&n| only.map_or(true, |o| o == n)) {
+            let mut i = 0;
+            while i < routes[n].segs.len() {
+                match self.clean_tap(n, &routes[n], i, routes) {
+                    Some(new) => {
+                        routes[n] = new;
+                        cleaned += 1;
+                        i = 0;
+                    }
+                    None => i += 1,
+                }
+            }
+        }
+        cleaned
+    }
+
+    /// net n without its short piece i, None when it has to stay
+    fn clean_tap(&self, n: usize, rt: &Route, i: usize, routes: &[Route]) -> Option<Route> {
+        let s = &rt.segs[i];
+        if seg_len(s) > s.w.min(4.0 * self.g) {
+            return None;
+        }
+        // centre lines (routed or fixed) on this layer, except piece i and `but`
+        let lines = |but: usize| -> Vec<([f64; 2], [f64; 2], f64)> {
+            let own = rt.segs.iter().enumerate().filter(move |(k, t)| *k != i && *k != but && t.l == s.l).map(|(_, t)| (t.a, t.b, t.w));
+            let fixed = self.fsegs_of[n].iter().map(|&k| &self.inp.fixed.segments[k]).filter(|f| f.layer == s.l);
+            own.chain(fixed.map(|f| (f.a, f.b, f.width))).collect()
+        };
+        let far = |p: [f64; 2], t: &([f64; 2], [f64; 2], f64)| dist_pt_seg(p[0], p[1], t.0[0], t.0[1], t.1[0], t.1[1]);
+        let holds = |new: &Route| {
+            let mut new = new.clone();
+            new.unrouted.clone_from(&rt.unrouted);
+            (self.split_terms(n, &new).len() <= self.split_terms(n, rt).len()).then_some(new)
+        };
+        for (on, off) in [(s.a, s.b), (s.b, s.a)] {
+            let at = Self::ends_at(rt, s.l, off, i);
+            if at.len() != 1 || self.fixed_point(n, rt, s.l, off) || self.fixed_point(n, rt, s.l, on) {
+                continue;
+            }
+            let b = &rt.segs[at[0]];
+            let start = if same(b.a, off) { b.b } else { b.a };
+            for t in lines(at[0]) {
+                if far(on, &t) > t.2 / 2.0 || far(off, &t) > t.2 / 2.0 {
+                    continue;
+                }
+                let Some(x) = intersect(start, sub(off, start), t.0, sub(t.1, t.0)) else { continue };
+                if far(x, &t) > 1e-6 || norm(sub(x, off)) > 4.0 * self.g || dot(sub(x, start), sub(off, start)) <= 1e-9 {
+                    continue;
+                }
+                let nb = Seg { l: b.l, w: b.w, a: start, b: x };
+                if self.taps_lost(n, rt, &[i, at[0]], std::slice::from_ref(&nb))
+                    || !self.copper_ok(n, std::slice::from_ref(&nb), &[], routes, false)
+                {
+                    continue;
+                }
+                let mut new = rt.clone();
+                new.segs[at[0]] = nb;
+                new.segs.remove(i);
+                if let Some(new) = holds(&new) {
+                    return Some(new);
+                }
+            }
+        }
+        // every other track that ends here still ends on something without this piece
+        let held = |p: [f64; 2]| {
+            Self::ends_at(rt, s.l, p, i).into_iter().all(|k| self.fixed_point(n, rt, s.l, p) || lines(k).iter().any(|t| far(p, t) < 1e-4))
+        };
+        if !held(s.a) || !held(s.b) {
+            return None;
+        }
+        let mut new = rt.clone();
+        new.segs.remove(i);
+        holds(&new)
+    }
+
     /// Pull-tight on the finished, legal copper: a corner b between a-b and b-c goes when a->c
     /// (straight, or with one 45-degree knee) is legal with the preferred clearance and shorter. Pair members keep
     /// their coupled run.
     pub(crate) fn pull_tight_final(&self, routes: &mut [Route], only: Option<usize>) -> f64 {
         let mut gain = 0.0;
         for n in 0..routes.len() {
-            if self.partner[n].is_some() || self.bundle_of[n].is_some() || only.is_some_and(|o| o != n) {
+            // the tracks of a `chain` must not come together before its pads
+            let chained = self.rules_of[n].iter().any(|&r| self.inp.rules[r].chain);
+            if chained || self.partner[n].is_some() || self.bundle_of[n].is_some() || only.is_some_and(|o| o != n) {
                 continue;
             }
             let mut passes = 0;
@@ -432,5 +514,6 @@ impl Router {
             self.pull_tight_final(routes, Some(n));
             self.remove_stubs(routes, Some(n));
         }
+        self.clean_taps(routes, Some(n));
     }
 }

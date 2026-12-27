@@ -3,10 +3,10 @@
 Usage (KiCad python):
   board_route.py <in.kicad_pcb> <out.kicad_pcb> [--bin <sxroute>] [--router-json router.json]
                  [--grid] [--iterations] [--via-cost] [--off ...] [--layer-cost 1,1.3] [--apply out.json]
-                 [--keep locked|all|none|classes:Clock,Power|nets:<file>] [--mem-limit 8] [--drc] [--plot]
+                 [--keep locked|all|none|classes:Clock,Power|nets:<file>] [--update] [--mem-limit 8] [--drc] [--plot]
 Keeps the placement, zones and rule areas. Tracks and vias selected by --keep (default: the locked ones) stay byte for
 byte as they are and go to the router as fixed copper; every other track and via is removed, and only new copper is
-written back.
+written back. --update is for a routed board after a change: all copper that still fits stays (update.py).
 Every design rule comes from the board's .kicad_pro / .kicad_dru, router preferences from router.json
 (project_rules.py); the rules used, with their source, are written to <out>.rules.md.
 """
@@ -17,9 +17,11 @@ import math
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -28,7 +30,9 @@ from collections import Counter, defaultdict
 import pcbnew
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pours  # noqa: E402
 import project_rules as PR  # noqa: E402
+import update as UP  # noqa: E402
 
 T, F = pcbnew.ToMM, pcbnew.FromMM
 
@@ -156,7 +160,53 @@ def route_layers(b, pf):
     return [l for l in cu if l not in planes], planes
 
 
+def small_vias(spec, g, what):
+    """the smaller via sizes a router.json entry allows, without those the project or the drill sizes do not"""
+    dmin = max(0.3, g.get("min_drill", 0.0))
+    out = []
+    for v in spec.get("vias", []):
+        if v[1] >= dmin - 1e-9:
+            out.append(v)
+        else:
+            print(f"{what}: via {v[0]}/{v[1]} dropped, drill under {dmin} mm")
+    return out
+
+
+def pin_rules(pf, pin, pads, idx, layers):
+    """router.json "rules" -> the router's: pads and layers as indices"""
+    out = []
+    for q in pf.get("rules", []):
+        chain = "chain" in q
+        ps = [pin(x) for x in q.get("chain", q.get("pads", []))]
+        e = {"pads": ps, "chain": chain, "first": bool(q.get("first", False))}
+        on = {pads[i]["net"] for i in ps}
+        if ps and (len(ps) < 2 or len(on) != 1 or -1 in on):
+            sys.exit(f"router.json rules: {q}: needs at least two pads, all on one net")
+        if q.get("net") is not None:
+            if q["net"] not in idx:
+                sys.exit(f"router.json rules: no net {q['net']}")
+            e["net"] = idx[q["net"]]
+            if ps and on != {e["net"]}:
+                sys.exit(f"router.json rules: {q}: the pads are not on net {q['net']}")
+        elif not ps:
+            sys.exit(f"router.json rules: {q}: needs pads or a net")
+        if "layers" in q:
+            bad = [n for n in q["layers"] if n not in layers]
+            if bad or not q["layers"]:
+                sys.exit(f"router.json rules: {q}: not a routed layer: {', '.join(bad)}")
+            e["layers"] = [layers.index(n) for n in q["layers"]]
+        for k in ("max_vias", "max_length"):
+            if k in q:
+                e[k] = q[k]
+        more = sorted(set(q) - {"pads", "chain", "net", "layers", "max_vias", "max_length", "first"})
+        if more:
+            print(f"warning: router.json rules: unknown {', '.join(more)} (a typo?)")
+        out.append(e)
+    return out
+
+
 def extract(b, rules, grid, iterations, via_cost):
+    """-> (the router's input, pairs, the uuid of each pad in the input)"""
     g, pf = rules["global"], rules["prefs"]
     RL, planes = route_layers(b, pf)
     rules["sources"].append(("route layers", ", ".join(b.GetLayerName(l) for l in RL), "board stack + router.json route_layers"))
@@ -181,7 +231,7 @@ def extract(b, rules, grid, iterations, via_cost):
         if n in in_pair:
             e["shovable"] = False
         nets.append(e)
-    pads, hole_areas = [], []
+    pads, hole_areas, pad_ids = [], [], []
     for f in b.GetFootprints():
         for p in f.Pads():
             bb = p.GetBoundingBox()
@@ -204,6 +254,7 @@ def extract(b, rules, grid, iterations, via_cost):
             d["drill"], more = pad_hole(p, d["x"], d["y"], rules)
             hole_areas += more
             pads.append(d)
+            pad_ids.append(UP.uid(p))
     fixed = fixed_copper(b, RL, idx)
     # neck-down (skill: "necked only at fine-pitch pads"): a track leaving a pad must fit between the pad's foreign
     # neighbours with their clearance (the larger of the two classes) and the router's half-grid margin
@@ -213,7 +264,7 @@ def extract(b, rules, grid, iterations, via_cost):
         hsh[(int(q["x"] // 1.5), int(q["y"] // 1.5))].append(q)
     every = list(range(len(RL)))
     for d in pads:
-        if d["net"] < 0 or not nets[d["net"]]["route"]:
+        if d["net"] < 0:
             continue
         w = nets[d["net"]]["width"]
         lim = w
@@ -250,12 +301,9 @@ def extract(b, rules, grid, iterations, via_cost):
     # fan-out vias for pour and plane nets (router.json "fanout")
     fo = pf.get("fanout") or {}
     if fo.get("nets"):
-        dmin = max(0.3, g.get("min_drill", 0.0))
-        small = [v for v in fo.get("vias", []) if v[1] >= dmin - 1e-9]
-        for v in fo.get("vias", []):
-            if v not in small:
-                print(f"fanout: via {v[0]}/{v[1]} dropped, drill under {dmin} mm")
-        out["fanout"] = {"nets": [idx[n] for n in fo["nets"] if n in idx], "max": fo.get("max", 1.5), "vias": small}
+        in_pad = [i for i, q in enumerate(pads) if q["num"] and f"{q['ref']}.{q['num']}" in fo.get("in_pad", [])]
+        out["fanout"] = {"nets": [idx[n] for n in fo["nets"] if n in idx], "max": fo.get("max", 1.5), "vias": small_vias(fo, g, "fanout"),
+                         "in_pad": in_pad}
         rules["sources"].append(("fan-out vias", f"{', '.join(fo['nets'])} within {fo.get('max', 1.5)} mm", "router.json fanout"))
     # buses (router.json "bundles") and broadside coupling (router.json "broadside")
     out["bundles"] = bundles(pf.get("bundles", []), nets, {n for pr in PAIRS for n in pr})
@@ -291,7 +339,16 @@ def extract(b, rules, grid, iterations, via_cost):
     out["lengths"] = ls
     out["swap_groups"] = [{"pads": [pin(x) for x in q["pads"]], "linked": [[pin(x) for x in l] for l in q.get("linked", [])]}
                           for q in pf.get("swap_groups", [])]
-    # pairs: each member is measured between its two pads farthest apart (socket -> resistor, resistor -> ESP32)
+    out["rules"] = pin_rules(pf, pin, pads, idx, out["layers"])
+    for q in pf.get("rules", []):
+        rules["sources"].append(("connection rule", ", ".join(f"{k} {v}" for k, v in q.items()), "router.json rules"))
+    out["clearances"] = [{"a": [idx[n] for n in q["a"]], "b": [idx[n] for n in q["b"]], "min": q["min"]} for q in PR.between_nets(rules, names)]
+    wd = pf.get("widen") or {}
+    wide = [n for n in names if any(fnmatch.fnmatchcase(n, x) for x in wd.get("nets", [])) or set(wd.get("classes", [])) & set(PR.net_rule(rules, n)["names"])]
+    out["widen"] = [{"net": idx[n], "max": wd.get("max", 1.5)} for n in wide]
+    if wide:
+        rules["sources"].append(("widened tracks", f"{', '.join(wide)} up to {wd.get('max', 1.5)} mm", "router.json widen"))
+    # pairs: each member is measured between its two pads farthest apart
     pl = []
 
     def far_ends(net):
@@ -307,7 +364,25 @@ def extract(b, rules, grid, iterations, via_cost):
     fixed_nets = {f["net"] for f in fixed["segments"]} | {v["net"] for v in fixed["vias"]}
     pl = [q for q in pl if q["p"] not in fixed_nets and q["n"] not in fixed_nets]
     out["pairs"] = pl
-    return out, PAIRS
+    return out, PAIRS, pad_ids
+
+
+def joined_by_pours(b, data, pad_ids):
+    """--update: what a pour already joins needs neither a track nor a fan-out via"""
+    number, skip = {u: i for i, u in enumerate(pad_ids)}, []
+    with_zone = {z.GetNetname() for z in b.Zones() if not z.GetIsRuleArea()}
+    for n in data["nets"]:
+        if n["name"] not in with_zone:
+            continue
+        for k, p in enumerate(pours.pieces(b, n["name"])):
+            ids = [number[UP.uid(x)] for x in p.pads if UP.uid(x) in number]
+            if n["route"]:
+                for i in ids:
+                    data["pads"][i]["join"] = k
+            elif k == 0:
+                skip += ids
+    if "fanout" in data:
+        data["fanout"]["skip"] = skip
 
 
 def bundles(spec, nets, in_pair):
@@ -419,9 +494,10 @@ def strip(b, keep):
     return n
 
 
-def fixed_copper(b, RL, idx):
+def fixed_copper(b, RL, idx, more=None, quiet=False):
     """the tracks, arcs and vias still on the board (the kept ones) as fixed copper for the router: real segments
-    (arcs as chords of at most 0.01 mm sagitta) and vias with their layer span"""
+    (arcs as chords of at most 0.01 mm sagitta) and vias with their layer span. `more`: uuid -> further fields"""
+    more = more or {}
     cu = {l: i for i, l in enumerate(RL)}
     segs, vias = [], []
     for t in b.GetTracks():
@@ -432,7 +508,7 @@ def fixed_copper(b, RL, idx):
             span = stack[min(stack.index(top), stack.index(bot)):max(stack.index(top), stack.index(bot)) + 1]
             ls = [cu[l] for l in span if l in cu]
             vias.append({"net": net, "x": T(t.GetX()), "y": T(t.GetY()), "dia": T(t.GetWidth(pcbnew.F_Cu)),
-                         "drill": T(t.GetDrillValue()), "layers": [] if len(ls) == len(RL) else ls})
+                         "drill": T(t.GetDrillValue()), "layers": [] if len(ls) == len(RL) else ls, **more.get(UP.uid(t), {})})
             continue
         if t.GetLayer() not in cu:
             continue
@@ -448,13 +524,14 @@ def fixed_copper(b, RL, idx):
         else:
             pts = [(T(t.GetStart().x), T(t.GetStart().y)), (T(t.GetEnd().x), T(t.GetEnd().y))]
         for p, q in zip(pts, pts[1:]):
-            segs.append({"net": net, "layer": cu[t.GetLayer()], "width": w, "a": list(p), "b": list(q)})
-    print(f"fixed copper: {len(segs)} segments, {len(vias)} vias", flush=True)
+            segs.append({"net": net, "layer": cu[t.GetLayer()], "width": w, "a": list(p), "b": list(q), **more.get(UP.uid(t), {})})
+    if not quiet:
+        print(f"fixed copper: {len(segs)} segments, {len(vias)} vias", flush=True)
     return {"segments": segs, "vias": vias}
 
 
 def apply(b, res):
-    """add the router's new copper (nothing is removed here: strip() did that before routing) and refill the zones"""
+    """add the router's new copper (nothing is removed here: strip() did that before routing). The zones are not refilled"""
     names_layer = {b.GetLayerName(l): l for l in b.GetEnabledLayers().CuStack()}
     for s in res["segments"]:
         t = pcbnew.PCB_TRACK(b)
@@ -473,7 +550,94 @@ def apply(b, res):
         via.SetDrill(F(v["drill"]))
         via.SetNet(b.FindNet(v["net"]))
         b.Add(via)
+
+
+def fill(b):
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+
+
+def side_run(a, b, data, pf, join=None, **changes):
+    """a short router run around the copper that is on the board now, everything else switched off. `join`: uuid ->
+    fields for pads and copper. -> the router's result, its copper already on the board"""
+    RL, idx = [b.GetLayerID(n) for n in data["layers"]], {n["name"]: i for i, n in enumerate(data["nets"])}
+    d = dict(data, zones=[z for z in data["zones"] if z["name"] == "drawing"] + copper_zones(b, RL, idx, pf),
+             fixed=fixed_copper(b, RL, idx, join, quiet=True), nets=[dict(n, route=False) for n in data["nets"]],
+             pairs=[], bundles=[], lengths=[], swap_groups=[], rules=[], widen=[], direct=[], stitch=[], diagnostics=False, verbose=False, threads=1)
+    d.pop("fanout", None)
+    d.update(changes)
+    r = Run(a.bin, d, quiet=True)
+    r.p.wait()
+    for t in r.ts:
+        t.join()
+    if r.p.returncode:
+        sys.exit(f"router failed ({r.p.returncode}): {''.join(r.log)[-600:]}")
+    res = json.loads(r.out)
+    apply(b, res)
+    return res
+
+
+def finish_pours(a, b, data, pf, g, pad_ids, res, raster=True):
+    """The nets left to the pours: with router.json "stitch" join their areas by vias (a raster, then one per loose
+    area) and what is still loose by tracks; always look what hangs together. Everything new goes into `res`; the pads
+    that are not on the main area of their net become res["open_pour"]"""
+    names = [n["name"] for n in data["nets"] if not n["route"]]
+    idx = {n["name"]: i for i, n in enumerate(data["nets"])}
+    st = pf.get("stitch") or {}
+    nets = [n for n in st.get("nets", []) if n in names]
+    for n in set(st.get("nets", [])) - set(nets):
+        print(f"warning: router.json stitch: {n} is no net of this board that is left to the pours")
+    number = {u: i for i, u in enumerate(pad_ids)}
+    count = Counter()
+
+    def add(new, what):
+        res["segments"] += new["segments"]
+        res["vias"] += new["vias"]
+        count[what] += len(new["vias"])
+        return len(new["vias"]) + len(new["segments"])
+    if nets:
+        vias, pitch = small_vias(st, g, "stitch"), st.get("pitch", 2.54)
+        # KiCad deletes areas without a connection when it fills: not before they had their chance
+        modes = [(z, z.GetIslandRemovalMode()) for z in b.Zones() if z.GetNetname() in nets and not z.GetIsRuleArea()]
+        for z, _ in modes:
+            z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_NEVER)
+        fill(b)
+        if raster and pitch > 0:
+            spots = [{"net": idx[n], "spots": s} for n in nets for s in pours.grid_spots(pours.pieces(b, n), pitch, data["outline"])]
+            if spots:
+                add(side_run(a, b, data, pf, stitch=spots), "raster")
+        for _ in range(4):
+            fill(b)
+            want = []
+            for n in nets:
+                ps = pours.pieces(b, n)
+                for p in ps[1:]:
+                    if p.areas and (p.pads or p.mm2() >= 1.0):
+                        s = pours.island_spots(p, ps[0])
+                        if s:
+                            want.append({"net": idx[n], "spots": s, "vias": vias})
+            if not want or not add(side_run(a, b, data, pf, stitch=want), "areas"):
+                break
+        # pads that no area reaches: a track to the nearest copper of the main piece
+        join, loose = {}, []
+        for n in nets:
+            ps = pours.pieces(b, n)
+            for k, p in enumerate(ps):
+                e = {"join": k + 1} if p.pads or k == 0 else {"net": -1}
+                join.update({UP.uid(x): e for x in p.pads + p.vias + p.tracks})
+            if any(p.pads for p in ps[1:]):
+                loose.append(n)
+        if loose:
+            pads = [dict(p, **join.get(u, {})) for p, u in zip(data["pads"], pad_ids)]
+            add(side_run(a, b, data, pf, join, pads=pads, nets=[dict(n, route=n["name"] in loose) for n in data["nets"]]), "tracks")
+        for z, m in modes:
+            z.SetIslandRemovalMode(m)
+    fill(b)
+    res["open_pour"], res["stitch_vias"] = [], count["raster"] + count["areas"]
+    if nets:
+        print(f"stitching {', '.join(nets)}: {count['raster']} vias in the raster, {count['areas']} for loose areas")
+    for n, (total, loose, ps) in pours.check(b, names).items():
+        res["open_pour"] += [[n, number[UP.uid(p)]] for p in loose if UP.uid(p) in number]
+        print(f"pour {n}: {total - len(loose)} of {total} pads on the main area" + (f", {len(loose)} OPEN" if loose else ""))
 
 
 def plot_open(b, data, res, path):
@@ -555,9 +719,10 @@ def run_drc(path):
 class Run:
     """one sxroute process; its progress lines ("[  12.3 s] round 2: ...") go to stderr while it works"""
 
-    def __init__(self, binary, data, tag=""):
-        self.t0, self.log, self.out, self.data = time.time(), [], "", data
-        self.p = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def __init__(self, binary, data, tag="", quiet=False):
+        self.t0, self.log, self.out, self.data, self.quiet = time.time(), [], "", data, quiet
+        # a session of its own: an interrupt from the keyboard reaches it only through ask_to_stop
+        self.p = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         self.ts = [threading.Thread(target=f, daemon=True) for f in (lambda: self._err(tag), self._read, self._write)]
         for t in self.ts:
             t.start()
@@ -565,7 +730,7 @@ class Run:
     def _err(self, tag):
         for ln in self.p.stderr:
             self.log.append(ln)
-            if ln.startswith(("[", "memory", "warning")):
+            if ln.startswith("warning") or (not self.quiet and ln.startswith(("[", "memory"))):
                 sys.stderr.write(tag + ln)
                 sys.stderr.flush()
 
@@ -582,6 +747,11 @@ class Run:
     def done(self):
         return self.p.poll() is not None and not any(t.is_alive() for t in self.ts)
 
+    def ask_to_stop(self):
+        """the router ends as soon as it can and writes the best state it has"""
+        if self.p.poll() is None:
+            self.p.send_signal(signal.SIGINT)
+
     def stop(self):
         self.p.kill()
         self.p.wait()
@@ -591,7 +761,9 @@ class Run:
 
 def route_tries(a, data):
     """up to 1 + --retries runs, --jobs at the same time: the first clean result (or one whose open pads no try can
-    connect) wins and stops the others, otherwise the best one counts. Returns (result, log, "seed .., batch ..") or (None, reason, "")."""
+    connect) wins and stops the others, otherwise the best one counts. After an interrupt (Ctrl-C, SIGTERM) the runs end
+    with what they have and no further one starts; a second interrupt ends everything at once.
+    Returns (result, log, "seed .., batch ..") or (None, reason, "")."""
     cores = os.cpu_count() or 2
     x0, y0, x1, y1 = data["outline"]
     mcells = (x1 - x0) * (y1 - y0) / data["grid"] ** 2 * len(data["layers"]) / 1e6
@@ -600,6 +772,17 @@ def route_tries(a, data):
     # another number of nets routed together changes tight spots more than another seed does
     todo = [(a.seed + k, (4, 16, 1, 8)[k % 4]) for k in range(1 + a.retries)]
     running, best, why = [], None, "every try ran over the time limit"
+    asked = []
+
+    def on_signal(sig, _):
+        if asked:
+            raise KeyboardInterrupt
+        asked.append(sig)
+        print("stopping: the best state so far is written (once more: end at once)", flush=True)
+        todo.clear()
+        for _, r in running:
+            r.ask_to_stop()
+    before = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
         while todo or running:
             while todo and len(running) < jobs:
@@ -611,7 +794,7 @@ def route_tries(a, data):
             for e in list(running):
                 name, r = e
                 if not r.done():
-                    if time.time() - r.t0 > a.timeout:
+                    if time.time() - r.t0 > a.timeout + 120:          # it should have ended by itself
                         r.stop()
                         running.remove(e)
                         print(f"{name}: over {a.timeout:.0f} s", flush=True)
@@ -623,7 +806,8 @@ def route_tries(a, data):
                     print(f"{name}: {why}", flush=True)
                     continue
                 c = json.loads(r.out)
-                print(f"{name}: {len(c['unrouted'])} pad(s) open, {c['conflicts']} conflicts, {time.time() - r.t0:.0f} s", flush=True)
+                print(f"{name}: {len(c['unrouted'])} pad(s) open, {c['conflicts']} conflicts, {time.time() - r.t0:.0f} s"
+                      + (f" (stopped: {c['stats']['stopped']})" if c["stats"].get("stopped") else ""), flush=True)
                 if best is None or (len(c["unrouted"]), c["conflicts"]) < (len(best[0]["unrouted"]), best[0]["conflicts"]):
                     best = (c, log, name)
                 if not c["unrouted"] and not c["conflicts"]:
@@ -632,6 +816,8 @@ def route_tries(a, data):
                     print("every open pad is closed in by fixed things: another try cannot connect it", flush=True)
                     return best
     finally:
+        for s, h in before.items():
+            signal.signal(s, h)
         for _, r in running:
             r.stop()
     return best or (None, why, "")
@@ -646,6 +832,7 @@ def main():
     ap.add_argument("--grid", type=float, default=None)
     ap.add_argument("--iterations", type=int, default=None)
     ap.add_argument("--via-cost", type=float, default=None)
+    ap.add_argument("--chain", type=int, default=None, help="chained rip-up: at most this many nets routed again (default: router.json)")
     ap.add_argument("--off", default="", help="comma list of features to switch off: pathfinder,ripup,shove,pulltight,pairs")
     ap.add_argument("--layer-cost", default="", help="cost factors per layer, e.g. 1,1.3")
     ap.add_argument("--apply", default="", help="router output .json to write into the board instead of routing")
@@ -657,8 +844,10 @@ def main():
                     "memory limit asks for it). Above 1 the first clean result wins, so it can differ between runs")
     ap.add_argument("--keep", default="locked", help="existing tracks and vias that stay as fixed copper: locked "
                     "(default), all, none, classes:Clock,Power, nets:<file>")
+    ap.add_argument("--update", action="store_true", help="the board is routed and something has changed: keep all copper that "
+                    "still fits the nets and rules, release the rest, route what is open; <out>.update.json lists both")
     ap.add_argument("--mem-limit", type=float, default=None, help="GB; the router refuses to start above it")
-    ap.add_argument("--timeout", type=float, default=3600, help="seconds per router run; a run over it counts as failed")
+    ap.add_argument("--timeout", type=float, default=3600, help="seconds per router run; over it the run ends with the best state it has")
     ap.add_argument("--drc", action="store_true", help="run kicad-cli DRC (zones refilled) on the result and print it")
     ap.add_argument("--plot", action="store_true", help="write <out>.open.svg (open connections over the parts) and "
                     "<out>.congestion.json / .<layer>.png (where the nets fought for room), and name the nets in the way")
@@ -669,6 +858,10 @@ def main():
     rules = PR.load(a.inp, a.router_json)
     pf = rules["prefs"]
     read_net_classes(b, rules)
+    if a.update:
+        if a.keep != "locked" or a.apply:
+            sys.exit("--update keeps all copper that fits: not together with --keep or --apply")
+        a.keep = "all"
     removed = strip(b, keep_filter(a.keep, rules))
     print(f"--keep {a.keep}: {len(list(b.GetTracks()))} tracks/vias kept, {removed} removed", flush=True)
 
@@ -681,23 +874,41 @@ def main():
     if a.apply:
         res = json.load(open(a.apply))
         apply(b, res)
+        fill(b)
+        for n, (total, loose, _) in pours.check(b, [n for n in pf["unrouted_nets"] if b.FindNet(n)]).items():
+            print(f"pour {n}: {total - len(loose)} of {total} pads on the main area" + (f", {len(loose)} OPEN" if loose else ""))
         save()
         print(f"applied {a.apply}: {len(res['segments'])} pieces, {len(res['vias'])} vias -> {a.out}")
         if a.drc:
             run_drc(a.out)
         return
     a.bin = PR.find_bin(a.bin)
-    pcbnew.ZONE_FILLER(b).Fill(b.Zones())          # zone fills as they will be around the kept copper
-    data, PAIRS = extract(b, rules, *(pf[k] if v is None else v for k, v in (("grid", a.grid), ("iterations", a.iterations), ("via_cost", a.via_cost))))
+    change = {}
+    if a.update:
+        freed, renamed, warn = UP.settle(b)
+        with tempfile.TemporaryDirectory() as t:
+            more, w = UP.release_errors(b, a.inp, t)
+        change = {"released": freed + more, "renamed": renamed}
+        for old, new, k in renamed:
+            print(f"update: {k} pieces of {old or 'no net'} now belong to {new}")
+        for q in change["released"]:
+            print(f"update: released {q['kind']} of {q['net'] or 'no net'} at {q['a'][0]}, {q['a'][1]}: {q['why']}")
+        for x in warn + w:
+            print("warning: update:", x)
+    fill(b)          # zone fills as they will be around the kept copper
+    data, PAIRS, pad_ids = extract(b, rules, *(pf[k] if v is None else v for k, v in (("grid", a.grid), ("iterations", a.iterations), ("via_cost", a.via_cost))))
     if a.mem_limit is not None:
         data["mem_limit"] = a.mem_limit
     elif "mem_limit" in pf:
         data["mem_limit"] = pf["mem_limit"]
+    data["chain"] = pf["chain"] if a.chain is None else a.chain
+    data["chain_stall"], data["chain_time"], data["time_limit"] = pf["chain_stall"], pf["chain_time"], a.timeout
+    if a.update:
+        joined_by_pours(b, data, pad_ids)
     rep = PR.report(rules, PAIRS)
     open(os.path.splitext(a.out)[0] + ".rules.md", "w").write(f"# Rules used for {os.path.basename(a.out)}\n\n{rep}\n")
     for name, why in rules["ignored"]:
-        if why.startswith("unknown key"):
-            print(f"warning: router.json: {name}: {why}")
+        print(f"warning: router.json: {name}: {why}" if why.startswith("unknown key") else f"warning: rule '{name}' is ignored: {why}")
     for p in rules["problems"]:
         print("RULE PROBLEM:", p)
     if rules["problems"]:
@@ -727,7 +938,8 @@ def main():
         sys.exit("router: " + log)
     sys.stderr.write(log[-4000:])
     print(f"{name} used", flush=True)
-    json.dump(res, open(os.path.splitext(a.out)[0] + ".out.json", "w"))
+    jout = os.path.splitext(a.out)[0] + ".out.json"
+    json.dump(res, open(jout, "w"))
     print(f"routed in {time.time() - t0:.1f} s: {len(res['segments'])} pieces, {len(res['vias'])} vias, "
           f"length {res['length']:.0f} mm, conflicts {res['conflicts']}, unrouted pads {len(res['unrouted'])}", flush=True)
     keys = [(p.get("ref", "?"), p.get("num", "")) for p in data["pads"]]
@@ -751,7 +963,17 @@ def main():
         want += [f"{q['reference']} {q['ref_length'] or -1:.2f} +/- {q['tol']}"] if q["reference"] else []
         print(f"  length {q['net']}: {q['length']:.2f} mm ({', '.join(want)}), {q['bumps']} bump(s): {'ok' if q['ok'] else 'NOT MET'}")
     for n, by in res.get("blocked_by", []):
-        print(f"  {n}: way held by {', '.join(by[:8]) if by else 'fixed things only (pads, fixed copper, kept zones, rule areas)'}")
+        if by:
+            print(f"  {n}: way held by {', '.join(by[:8])}")
+    for q in res.get("closed_by", []):
+        print(f"  {q['net']} {'.'.join(keys[q['pad']])} is closed in by fixed things, nearest first:")
+        for w in q["by"]:
+            what = w["kind"] + (f" {'.'.join(keys[w['pad']])}" if w["pad"] is not None else "") + (f" of {w['net']}" if w["net"] else "")
+            print(f"    {what} at {w['x']:.2f}, {w['y']:.2f} ({w['distance']:.2f} mm away)")
+    for q in res.get("rules", []):
+        what = " - ".join(".".join(keys[i]) for i in q["pads"]) or "whole net"
+        size = "open" if q["length"] is None else f"{q['length']:.2f} mm, {q['vias']} via(s)"
+        print(f"  rule {q['net']} {what}: {size}: {'ok' if q['ok'] else 'NOT MET: ' + q['why']}")
     if res.get("swaps"):
         sw = os.path.splitext(a.out)[0] + ".swaps.csv"
         with open(sw, "w") as fh:
@@ -764,7 +986,16 @@ def main():
         print(f"  pair {pr['p']} / {pr['n']}: {pr['len_p']:.3f} / {pr['len_n']:.3f} mm, skew {'unknown (open)' if pr['skew'] is None else format(pr['skew'], '.3f') + ' mm'}, {pr['bumps']} bump(s)")
     print("  stats:", json.dumps(res.get("stats", {})))
     apply(b, res)
+    finish_pours(a, b, data, pf, rules["global"], pad_ids, res, raster=not a.update)
+    json.dump(res, open(jout, "w"))
     save()
+    for n, i in res["open_pour"]:
+        print(f"  not on the main area: {n} {'.'.join(keys[i])}")
+    print(f"open connections: {len(res['unrouted'])} pads of routed nets, {len(res['open_pour'])} pads at the pours")
+    if a.update:
+        change["new"] = [dict(s, kind="track") for s in res["segments"]] + [dict(v, kind="via") for v in res["vias"]]
+        json.dump(change, open(os.path.splitext(a.out)[0] + ".update.json", "w"), indent=1)
+        print(f"update: {len(change['released'])} pieces released, {len(change['new'])} new -> {os.path.splitext(a.out)[0]}.update.json")
     print("->", a.out)
     if a.plot:
         plot_open(b, data, res, os.path.splitext(a.out)[0] + ".open.svg")

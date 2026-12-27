@@ -12,6 +12,7 @@
 
 mod board;
 mod check;
+mod finish;
 mod geom;
 mod input;
 mod lengths;
@@ -19,6 +20,7 @@ mod negotiate;
 mod output;
 mod raster;
 mod refine;
+mod rules;
 mod search;
 mod stamp;
 mod tighten;
@@ -43,13 +45,14 @@ fn refuse(why: &str) -> ! {
 fn main() {
     if let Some(a) = std::env::args().nth(1) {
         match a.as_str() {
-            "--version" | "-V" => println!("sxroute {}", env!("CARGO_PKG_VERSION")),
+            "--version" | "-V" => println!("sxroute {}", env!("SXROUTE_VERSION")),
             "--help" | "-h" => println!("{HELP}"),
             _ => refuse(&format!("unknown argument {a}\n{HELP}")),
         }
         return;
     }
     let t0 = std::time::Instant::now();
+    util::listen_for_stop();
     let mut text = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut text) {
         refuse(&format!("cannot read stdin: {e}"));
@@ -77,7 +80,14 @@ fn main() {
         });
     }
     let lengths = r.match_lengths(&mut routes);
+    r.stats.stopped = match (util::stop_asked(), r.halted()) {
+        (true, _) => "signal",
+        (_, true) => "time limit",
+        _ => "",
+    };
     r.report_split(&mut routes);
+    r.stitch(&routes);
+    r.widen(&mut routes);
     r.stats.hopeless = routes.iter().enumerate().map(|(n, rt)| rt.unrouted.len() - r.open_live(n, rt)).sum();
     if !r.inp.pairs.is_empty() || !lengths.is_empty() {
         conflicts = conflicts.max(r.conflicts(&routes).len());

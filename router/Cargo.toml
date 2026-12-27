@@ -1,9 +1,12 @@
 [package]
 name = "sxroute"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Grid A* PCB autorouter with negotiated congestion (PathFinder), push-and-shove and pull-tight"
 license = "MIT"
+readme = "../README.md"
+keywords = ["pcb", "kicad", "autorouter", "routing", "eda"]
+publish = false
 rust-version = "1.80"
 
 [dependencies]

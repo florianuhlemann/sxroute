@@ -80,7 +80,7 @@ impl Router {
                 .collect();
             order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
             let mut at = 0;
-            while at < order.len() {
+            while at < order.len() && !self.halted() {
                 // several nets at the same time, each alone against the same board. Their results are taken in order; after
                 // the first change the rest is thrown away and tried again, so the outcome is that of one net after another
                 let width = if self.inp.refine_rip { 1 } else { self.threads };
@@ -117,7 +117,7 @@ impl Router {
                     self.stats.refine_gain
                 );
             }
-            if changed == 0 {
+            if changed == 0 || self.halted() {
                 break;
             }
         }

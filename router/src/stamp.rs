@@ -87,6 +87,15 @@ impl Router {
 
     // -------------------------------------------------------------- obstacle raster cache
 
+    /// clearance of the copper a raster is made for from copper of net m, and the preferred one
+    fn gap(&self, k: Key, m: i64) -> f64 {
+        k.c.max(self.cls(m)).max(self.between(k.group, m))
+    }
+
+    fn pgap(&self, k: Key, m: i64) -> f64 {
+        k.pc.max(self.pcls(m)).max(self.between(k.group, m))
+    }
+
     pub(crate) fn static_items(&self) -> Vec<Item> {
         let mut v: Vec<Item> = (0..self.inp.pads.len()).map(Item::Pad).collect();
         v.extend((0..self.inp.fixed.segments.len()).map(Item::FSeg));
@@ -105,12 +114,12 @@ impl Router {
 
     /// Fixed copper gets no grid margin: it lies off the grid, and half a step more blocked the free member of a locked
     /// USB pair at the receptacle pins. The exact checks catch what the smaller margin lets through.
-    pub(crate) fn stamp_static_t<F: FnMut(usize, usize, usize)>(&self, k: [f64; 3], it: Item, f_: &mut F) {
-        let ([c, pc, w], mg) = (k, self.marg);
+    pub(crate) fn stamp_static_t<F: FnMut(usize, usize, usize)>(&self, k: Key, it: Item, f_: &mut F) {
+        let (w, mg) = (k.w, self.marg);
         match it {
             Item::Pad(i) => {
                 let p = &self.inp.pads[i];
-                let (rh, rp) = (c.max(self.cls(p.net)) + w / 2.0 + mg, pc.max(self.pcls(p.net)) + w / 2.0 + mg);
+                let (rh, rp) = (self.gap(k, p.net) + w / 2.0 + mg, self.pgap(k, p.net) + w / 2.0 + mg);
                 let bb = [p.x - p.hw, p.y - p.hh, p.x + p.hw, p.y + p.hh];
                 for l in 0..self.nl {
                     if p.on(l) {
@@ -125,8 +134,8 @@ impl Router {
             Item::FSeg(i) => {
                 let f = &self.inp.fixed.segments[i];
                 let l = f.layer;
-                let rh = c.max(self.cls(f.net)) + w / 2.0 + f.width / 2.0 - 1e-4;
-                let rp = pc.max(self.pcls(f.net)) + w / 2.0 + f.width / 2.0 + mg;
+                let rh = self.gap(k, f.net) + w / 2.0 + f.width / 2.0 - 1e-4;
+                let rp = self.pgap(k, f.net) + w / 2.0 + f.width / 2.0 + mg;
                 let bb = seg_bb(f.a, f.b, 0.0);
                 let d = |x: f64, y: f64| dist_pt_seg(x, y, f.a[0], f.a[1], f.b[0], f.b[1]);
                 self.stamp_area(bb, rh, d, |cc| f_(l, cc, HARD));
@@ -135,8 +144,8 @@ impl Router {
             Item::FVia(i) => {
                 let v = &self.inp.fixed.vias[i];
                 let m = self.fvia_mask(i);
-                let rh = (c.max(self.cls(v.net)) + v.dia / 2.0).max(self.inp.hole_copper + v.drill / 2.0) + w / 2.0 - 1e-4;
-                let rp = pc.max(self.pcls(v.net)) + v.dia / 2.0 + w / 2.0 + mg;
+                let rh = (self.gap(k, v.net) + v.dia / 2.0).max(self.inp.hole_copper + v.drill / 2.0) + w / 2.0 - 1e-4;
+                let rp = self.pgap(k, v.net) + v.dia / 2.0 + w / 2.0 + mg;
                 let d = |x: f64, y: f64| ((x - v.x).powi(2) + (y - v.y).powi(2)).sqrt();
                 for l in 0..self.nl {
                     if m & (1u64 << l) != 0 {
@@ -152,7 +161,7 @@ impl Router {
                         continue;
                     }
                     if p.zone {
-                        let (rh, rp) = (c.max(self.cls(p.net)) + w / 2.0 + mg, pc.max(self.pcls(p.net)) + w / 2.0 + mg);
+                        let (rh, rp) = (self.gap(k, p.net) + w / 2.0 + mg, self.pgap(k, p.net) + w / 2.0 + mg);
                         self.poly_cells(p, rh, &mut |cc| f_(l, cc, HARD));
                         self.poly_cells(p, rp, &mut |cc| f_(l, cc, NEAR));
                     } else if p.tracks {
@@ -164,31 +173,23 @@ impl Router {
     }
 
     /// routed copper of net m into a track key: `soft` (minimum clearance) and/or `snear` (preferred clearance)
-    pub(crate) fn stamp_route_t<F: FnMut(usize, usize, usize)>(
-        &self,
-        k: [f64; 3],
-        m: usize,
-        rt: &Route,
-        soft: bool,
-        near: bool,
-        f_: &mut F,
-    ) {
-        let ([c, pc, w], mg) = (k, self.marg);
+    pub(crate) fn stamp_route_t<F: FnMut(usize, usize, usize)>(&self, k: Key, m: usize, rt: &Route, soft: bool, near: bool, f_: &mut F) {
+        let (w, mg) = (k.w, self.marg);
         for sg in &rt.segs {
             let bb = seg_bb(sg.a, sg.b, 0.0);
             let d = |x: f64, y: f64| dist_pt_seg(x, y, sg.a[0], sg.a[1], sg.b[0], sg.b[1]);
             let l = sg.l;
             if soft {
-                let r = c.max(self.cls(m as i64)) + w / 2.0 + sg.w / 2.0 + mg;
+                let r = self.gap(k, m as i64) + w / 2.0 + sg.w / 2.0 + mg;
                 self.stamp_area(bb, r, d, |cc| f_(l, cc, SOFT));
             }
             if near {
-                let r = pc.max(self.pcls(m as i64)) + w / 2.0 + sg.w / 2.0 + mg;
+                let r = self.pgap(k, m as i64) + w / 2.0 + sg.w / 2.0 + mg;
                 self.stamp_area(bb, r, d, |cc| f_(l, cc, SNEAR));
             }
         }
         if soft && self.inp.via.is_some() {
-            let rv = (c.max(self.cls(m as i64)) + self.vdia(m) / 2.0).max(self.inp.hole_copper + self.vdrill(m) / 2.0) + w / 2.0 + mg;
+            let rv = (self.gap(k, m as i64) + self.vdia(m) / 2.0).max(self.inp.hole_copper + self.vdrill(m) / 2.0) + w / 2.0 + mg;
             for p in &rt.vias {
                 for l in 0..self.nl {
                     self.stamp_area(
@@ -202,18 +203,18 @@ impl Router {
         }
     }
 
-    pub(crate) fn build_tkey(&self, c: f64, pc: f64, w: f64) -> TKey {
+    pub(crate) fn build_tkey(&self, key: Key) -> TKey {
         let n = self.nx * self.ny * self.nl;
         let nc = self.nx * self.ny;
-        let mut k = TKey { c, pc, w, cells: vec![[0; 4]; n], stamped: vec![Route::default(); self.inp.nets.len()], used: 0, pinned: false };
-        let re = self.inp.edge_clearance + w / 2.0 + self.marg;
+        let mut k = TKey { key, cells: vec![[0; 4]; n], stamped: vec![Route::default(); self.inp.nets.len()], used: 0, pinned: false };
+        let re = self.inp.edge_clearance + key.w / 2.0 + self.marg;
         self.edge_cells(re, &mut |cc| {
             for l in 0..self.nl {
                 bump(&mut k.cells[l * nc + cc][HARD], 1);
             }
         });
         for it in self.static_items() {
-            self.stamp_static_t([c, pc, w], it, &mut |l, cc, q| bump(&mut k.cells[l * nc + cc][q], 1));
+            self.stamp_static_t(key, it, &mut |l, cc, q| bump(&mut k.cells[l * nc + cc][q], 1));
         }
         k
     }
@@ -257,12 +258,12 @@ impl Router {
         }
     }
 
-    pub(crate) fn stamp_static_v<F: FnMut(usize)>(&self, k: [f64; 3], it: Item, f_: &mut F) {
-        let ([c, vd, vdr], mg) = (k, self.marg);
+    pub(crate) fn stamp_static_v<F: FnMut(usize)>(&self, k: Key, it: Item, f_: &mut F) {
+        let (vd, vdr, mg) = (k.w, k.drill, self.marg);
         match it {
             Item::Pad(i) => {
                 let p = &self.inp.pads[i];
-                let r = c.max(self.cls(p.net)) + vd / 2.0 + mg;
+                let r = self.gap(k, p.net) + vd / 2.0 + mg;
                 self.stamp_area([p.x - p.hw, p.y - p.hh, p.x + p.hw, p.y + p.hh], r, |x, y| p.dist(x, y), &mut *f_);
                 if let Some(r) = self.hole_reach(i) {
                     self.stamp_area([p.x, p.y, p.x, p.y], r + vd / 2.0 + mg, |x, y| (x - p.x).hypot(y - p.y), &mut *f_);
@@ -271,12 +272,12 @@ impl Router {
             }
             Item::FSeg(i) => {
                 let f = &self.inp.fixed.segments[i];
-                let r = (c.max(self.cls(f.net)) + vd / 2.0).max(self.inp.hole_copper + vdr / 2.0) + f.width / 2.0 - 1e-4;
+                let r = (self.gap(k, f.net) + vd / 2.0).max(self.inp.hole_copper + vdr / 2.0) + f.width / 2.0 - 1e-4;
                 self.stamp_area(seg_bb(f.a, f.b, 0.0), r, |x, y| dist_pt_seg(x, y, f.a[0], f.a[1], f.b[0], f.b[1]), &mut *f_);
             }
             Item::FVia(i) => {
                 let v = &self.inp.fixed.vias[i];
-                let r = (c.max(self.cls(v.net)) + vd / 2.0 + v.dia / 2.0).max(self.inp.hole_clearance + vdr / 2.0 + v.drill / 2.0) - 1e-4;
+                let r = (self.gap(k, v.net) + vd / 2.0 + v.dia / 2.0).max(self.inp.hole_clearance + vdr / 2.0 + v.drill / 2.0) - 1e-4;
                 self.stamp_area([v.x, v.y, v.x, v.y], r, |x, y| ((x - v.x).powi(2) + (y - v.y).powi(2)).sqrt(), &mut *f_);
             }
             Item::Poly(i) => {
@@ -285,7 +286,7 @@ impl Router {
                     return;
                 }
                 if p.zone {
-                    self.poly_cells(p, c.max(self.cls(p.net)) + vd / 2.0 + mg, f_);
+                    self.poly_cells(p, self.gap(k, p.net) + vd / 2.0 + mg, f_);
                 } else if p.vias {
                     self.poly_cells(p, vd / 2.0 + mg, f_);
                 }
@@ -293,9 +294,9 @@ impl Router {
         }
     }
 
-    pub(crate) fn stamp_route_v<F: FnMut(usize)>(&self, k: [f64; 3], m: usize, rt: &Route, f_: &mut F) {
-        let ([c, vd, vdr], mg) = (k, self.marg);
-        let cm = c.max(self.cls(m as i64));
+    pub(crate) fn stamp_route_v<F: FnMut(usize)>(&self, k: Key, m: usize, rt: &Route, f_: &mut F) {
+        let (vd, vdr, mg) = (k.w, k.drill, self.marg);
+        let cm = self.gap(k, m as i64);
         for sg in &rt.segs {
             let r = (cm + vd / 2.0).max(self.inp.hole_copper + vdr / 2.0) + sg.w / 2.0 + mg;
             self.stamp_area(seg_bb(sg.a, sg.b, 0.0), r, |x, y| dist_pt_seg(x, y, sg.a[0], sg.a[1], sg.b[0], sg.b[1]), &mut *f_);
@@ -306,13 +307,12 @@ impl Router {
         }
     }
 
-    pub(crate) fn build_vkey(&self, c: f64, vd: f64, vdr: f64) -> VKey {
+    pub(crate) fn build_vkey(&self, key: Key) -> VKey {
         let nc = self.nx * self.ny;
-        let mut k =
-            VKey { c, vd, vdr, cells: vec![[0; 2]; nc], stamped: vec![Route::default(); self.inp.nets.len()], used: 0, pinned: false };
-        self.edge_cells(self.inp.edge_clearance + vd / 2.0 + self.marg, &mut |cc| bump(&mut k.cells[cc][VHARD], 1));
+        let mut k = VKey { key, cells: vec![[0; 2]; nc], stamped: vec![Route::default(); self.inp.nets.len()], used: 0, pinned: false };
+        self.edge_cells(self.inp.edge_clearance + key.w / 2.0 + self.marg, &mut |cc| bump(&mut k.cells[cc][VHARD], 1));
         for it in self.static_items() {
-            self.stamp_static_v([c, vd, vdr], it, &mut |cc| bump(&mut k.cells[cc][VHARD], 1));
+            self.stamp_static_v(key, it, &mut |cc| bump(&mut k.cells[cc][VHARD], 1));
         }
         k
     }
@@ -340,63 +340,58 @@ impl Router {
                 .min_by_key(|(_, k)| k.used)
                 .map(|(i, k)| (i, k.used));
             match (t, v) {
-                (Some((i, ut)), Some((_, uv))) if ut <= uv => {
-                    self.tkeys[i] = TKey { c: self.tkeys[i].c, pc: self.tkeys[i].pc, w: self.tkeys[i].w, ..Default::default() }
-                }
-                (Some((i, _)), None) => {
-                    self.tkeys[i] = TKey { c: self.tkeys[i].c, pc: self.tkeys[i].pc, w: self.tkeys[i].w, ..Default::default() }
-                }
-                (_, Some((j, _))) => {
-                    self.vkeys[j] = VKey { c: self.vkeys[j].c, vd: self.vkeys[j].vd, vdr: self.vkeys[j].vdr, ..Default::default() }
-                }
+                (Some((i, ut)), Some((_, uv))) if ut <= uv => self.tkeys[i] = TKey { key: self.tkeys[i].key, ..Default::default() },
+                (Some((i, _)), None) => self.tkeys[i] = TKey { key: self.tkeys[i].key, ..Default::default() },
+                (_, Some((j, _))) => self.vkeys[j] = VKey { key: self.vkeys[j].key, ..Default::default() },
                 (None, None) => break,
             }
         }
     }
 
-    pub(crate) fn get_tkey(&mut self, c: f64, pc: f64, w: f64) -> usize {
+    pub(crate) fn get_tkey(&mut self, key: Key) -> usize {
         self.clock += 1;
-        let eq = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        let i = match self.tkeys.iter().position(|k| eq(k.c, c) && eq(k.pc, pc) && eq(k.w, w)) {
-            Some(i) => i,
-            None => {
-                self.tkeys.push(TKey { c, pc, w, ..Default::default() });
-                self.tkeys.len() - 1
-            }
-        };
+        let i = self.tkeys.iter().position(|k| k.key == key).unwrap_or_else(|| {
+            self.tkeys.push(TKey { key, ..Default::default() });
+            self.tkeys.len() - 1
+        });
         if self.tkeys[i].cells.is_empty() {
             self.evict(self.nx * self.ny * self.nl * 4);
-            self.tkeys[i] = self.build_tkey(c, pc, w);
+            self.tkeys[i] = self.build_tkey(key);
             self.stats.rasters_built += 1;
         }
         self.tkeys[i].used = self.clock;
         i
     }
 
-    pub(crate) fn get_vkey(&mut self, c: f64, vd: f64, vdr: f64) -> usize {
+    pub(crate) fn get_vkey(&mut self, key: Key) -> usize {
         self.clock += 1;
-        let eq = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        let i = match self.vkeys.iter().position(|k| eq(k.c, c) && eq(k.vd, vd) && eq(k.vdr, vdr)) {
-            Some(i) => i,
-            None => {
-                self.vkeys.push(VKey { c, vd, vdr, ..Default::default() });
-                self.vkeys.len() - 1
-            }
-        };
+        let i = self.vkeys.iter().position(|k| k.key == key).unwrap_or_else(|| {
+            self.vkeys.push(VKey { key, ..Default::default() });
+            self.vkeys.len() - 1
+        });
         if self.vkeys[i].cells.is_empty() {
             self.evict(self.nx * self.ny * 2);
-            self.vkeys[i] = self.build_vkey(c, vd, vdr);
+            self.vkeys[i] = self.build_vkey(key);
             self.stats.rasters_built += 1;
         }
         self.vkeys[i].used = self.clock;
         i
     }
 
+    /// the raster keys of net n: tracks of width w, and vias
+    pub(crate) fn tkey_of(&self, n: usize, w: f64) -> Key {
+        Key { c: self.inp.nets[n].clearance, pc: self.pcls(n as i64), w, drill: 0.0, group: self.group_of[n] }
+    }
+
+    pub(crate) fn vkey_of(&self, n: usize) -> Key {
+        Key { c: self.inp.nets[n].clearance, pc: 0.0, w: self.vdia(n), drill: self.vdrill(n), group: self.group_of[n] }
+    }
+
     /// bring the routed copper in a key up to date with `routes`
     pub(crate) fn sync_t(&mut self, ki: usize, routes: &[Route]) {
         let mut k = std::mem::take(&mut self.tkeys[ki]);
         let nc = self.nx * self.ny;
-        let key = [k.c, k.pc, k.w];
+        let key = k.key;
         for m in 0..routes.len() {
             let tgt = &routes[m];
             if k.stamped[m].segs != tgt.segs || k.stamped[m].vias != tgt.vias {
@@ -411,7 +406,7 @@ impl Router {
 
     pub(crate) fn sync_v(&mut self, vi: usize, routes: &[Route]) {
         let mut k = std::mem::take(&mut self.vkeys[vi]);
-        let key = [k.c, k.vd, k.vdr];
+        let key = k.key;
         for m in 0..routes.len() {
             let tgt = &routes[m];
             if k.stamped[m].segs != tgt.segs || k.stamped[m].vias != tgt.vias {
@@ -429,7 +424,7 @@ impl Router {
     pub(crate) fn patch_t(&self, ki: usize, n: usize, p: &mut Patch<4>) {
         let k = &self.tkeys[ki];
         let nc = self.nx * self.ny;
-        let key = [k.c, k.pc, k.w];
+        let key = k.key;
         p.reset(self.pg.count());
         let mut f = |l: usize, cc: usize, q: usize| bump(&mut p.at(&self.pg, &k.cells, nc, l, cc)[q], -1);
         for it in self.own_items(n) {
@@ -508,7 +503,7 @@ impl Router {
     pub(crate) fn patch_v(&self, vi: usize, n: usize, p: &mut Patch<2>) {
         let k = &self.vkeys[vi];
         let nc = self.nx * self.ny;
-        let key = [k.c, k.vd, k.vdr];
+        let key = k.key;
         p.reset(self.pg.npx * self.pg.npy);
         for it in self.own_items(n) {
             self.stamp_static_v(key, it, &mut |cc| bump(&mut p.at(&self.pg, &k.cells, nc, 0, cc)[VHARD], -1));
@@ -520,13 +515,23 @@ impl Router {
             if !q.layers.is_empty() {
                 self.stamp_area(
                     [q.x - q.hw, q.y - q.hh, q.x + q.hw, q.y + q.hh],
-                    k.vd / 2.0 + 0.05,
+                    key.w / 2.0 + 0.05,
                     |x, y| q.dist(x, y),
                     |cc| bump(&mut p.at(&self.pg, &k.cells, nc, 0, cc)[VHARD], 1),
                 );
             }
             // the holes of its own pads stay obstacles
-            self.stamp_pad_hole(i, k.vdr, &mut |cc| bump(&mut p.at(&self.pg, &k.cells, nc, 0, cc)[VHARD], 1));
+            self.stamp_pad_hole(i, key.drill, &mut |cc| bump(&mut p.at(&self.pg, &k.cells, nc, 0, cc)[VHARD], 1));
+        }
+        // and those of its own fixed vias
+        for v in self.fvias_of[n].iter().map(|&i| &self.inp.fixed.vias[i]) {
+            let r = self.inp.hole_clearance + key.drill / 2.0 + v.drill / 2.0 - 1e-4;
+            self.stamp_area(
+                [v.x, v.y, v.x, v.y],
+                r,
+                |x, y| (x - v.x).hypot(y - v.y),
+                |cc| bump(&mut p.at(&self.pg, &k.cells, nc, 0, cc)[VHARD], 1),
+            );
         }
     }
 
@@ -539,16 +544,15 @@ impl Router {
             if self.terms[n].len() < 2 {
                 continue;
             }
-            let (c, pc) = (self.inp.nets[n].clearance, self.pcls(n as i64));
             for w in self.widths(n) {
-                let k = self.get_tkey(c, pc, w);
+                let k = self.get_tkey(self.tkey_of(n, w));
                 self.tkeys[k].pinned = true;
                 if !ts.contains(&k) {
                     ts.push(k);
                 }
             }
             if self.inp.via.is_some() && self.nl > 1 {
-                let k = self.get_vkey(c, self.vdia(n), self.vdrill(n));
+                let k = self.get_vkey(self.vkey_of(n));
                 self.vkeys[k].pinned = true;
                 if !vs.contains(&k) {
                     vs.push(k);
@@ -566,14 +570,12 @@ impl Router {
         }
     }
 
-    pub(crate) fn find_tkey(&self, c: f64, pc: f64, w: f64) -> usize {
-        let eq = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        self.tkeys.iter().position(|k| eq(k.c, c) && eq(k.pc, pc) && eq(k.w, w)).expect("raster not prepared")
+    pub(crate) fn find_tkey(&self, key: Key) -> usize {
+        self.tkeys.iter().position(|k| k.key == key).expect("raster not prepared")
     }
 
-    pub(crate) fn find_vkey(&self, c: f64, vd: f64, vdr: f64) -> usize {
-        let eq = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        self.vkeys.iter().position(|k| eq(k.c, c) && eq(k.vd, vd) && eq(k.vdr, vdr)).expect("raster not prepared")
+    pub(crate) fn find_vkey(&self, key: Key) -> usize {
+        self.vkeys.iter().position(|k| k.key == key).expect("raster not prepared")
     }
 
     /// guide band for the second member of a pair: one grid step wide, at the pair gap from the partner's copper

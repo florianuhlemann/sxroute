@@ -1,5 +1,38 @@
 # Changelog — sxroute
 
+## 0.5.0 — 2026-12-27
+
+From routing two dense boards with 230 to 290 nets on two signal layers.
+
+**New**
+- Pours are checked: a pad that does not hang on the main area of its net is reported as open (`open_pour`). Before,
+  "0 open" said nothing about GND. `stitch` joins the areas with vias and loose pads with tracks.
+- `rules`: layers, vias and length of single connections, the order of the pads (`chain`), `first`. They hold while
+  routing; what cannot keep them stays open with the reason.
+- `--update`: route a changed board again and keep all copper that still fits.
+- `widen`: supply tracks as wide as the clearances allow.
+- Clearances and track widths for net names and net classes from `.kicad_dru`, also between two nets. Every ignored rule
+  is named in a warning.
+- What closes a pad in is named with kind, part, net and place (`closed_by`), the router's own fan-out apart.
+- A run that is over its time or interrupted writes the best state it has. The chain ends when it stalls (`chain_stall`,
+  `chain_time`).
+- `--version` and the output name the git state of a build that is no release.
+- Chained rip-up (`chain`, on by default, 400 steps). The repair accepted a move only when it helped at once. In a dense
+  field the way out needs a row of moves that each open as many pads as they close. An open net now takes the cheapest
+  way through other nets, those nets are taken out and wait their turn, and contested cells get dearer. A net with more
+  than 3 terminals loses only the pieces in the way. After drifting more than 25 open pads off, it goes back to the best state.
+  A net that is still open after its turn is queued again (6 turns), and when nothing waits any more the chain starts
+  again from the best state (40 times at most). It hands on the state with the fewest open pads it has seen.
+  Two nets that only throw each other out six turns in a row make everything within 2 mm of the spot give way.
+
+**Fixed**
+- Fan-out set a second via at pads that fixed copper already joins to one, and vias in other pads of the same net.
+- Branches ended in a 0.07 mm piece inside the trunk (`track_dangling` in the DRC).
+- The chained rip-up put out the same short track several times.
+- New vias keep the hole-to-hole distance from fixed vias of their own net.
+- A supply net whose largest pad is narrowed by its neighbours (fine-pitch pin) started its tree at that pad; the
+  full-width pads could not join there and were all reported as closed in. The tree now starts at one of the widest pads.
+
 ## 0.4.0 — 2026-12-23
 
 From the audit of 0.3.0 (`docs/audit-0.3.0.md`).

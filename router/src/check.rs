@@ -286,10 +286,15 @@ impl Router {
     }
 
     pub(crate) fn conflicts(&self, routes: &[Route]) -> Vec<(usize, usize, usize, usize)> {
+        self.conflicts_with(routes, None)
+    }
+
+    /// the same for one net against all others (`only`), when nothing else has moved
+    pub(crate) fn conflicts_with(&self, routes: &[Route], only: Option<usize>) -> Vec<(usize, usize, usize, usize)> {
         // (net a, seg a, net b, seg b) pairs closer than allowed; seg index usize::MAX = via;
         // copper against something fixed (pad, fixed copper, kept zone, rule area, edge) is (net, seg, net, usize::MAX - 1)
         let mut out = Vec::new();
-        for (a, rt) in routes.iter().enumerate() {
+        for (a, rt) in routes.iter().enumerate().filter(|(a, _)| only.map_or(true, |o| o == *a)) {
             for (i, s) in rt.segs.iter().enumerate() {
                 if self.seg_bad(a, s, false, 1e-4) {
                     out.push((a, i, a, usize::MAX - 1));
@@ -317,7 +322,7 @@ impl Router {
             }
         }
         let mut cand = Vec::new();
-        for (ia, &(a, i, va)) in items.iter().enumerate() {
+        for (ia, &(a, i, va)) in items.iter().enumerate().filter(|(_, it)| only.map_or(true, |o| o == it.0)) {
             let qb = if va {
                 let v = routes[a].vias[i];
                 [v[0] - self.reach, v[1] - self.reach, v[0] + self.reach, v[1] + self.reach]
@@ -328,7 +333,7 @@ impl Router {
             bk.query(qb, &mut cand);
             for &ib in &cand {
                 let (b, j, vb) = items[ib as usize];
-                if ib as usize <= ia || b == a {
+                if (only.is_none() && ib as usize <= ia) || b == a {
                     continue;
                 }
                 let bad = match (va, vb) {

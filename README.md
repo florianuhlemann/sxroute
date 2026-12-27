@@ -3,6 +3,9 @@
 sxroute routes a placed KiCad board: every net except the ones you leave to copper pours (GND by default).
 It is a grid router written in Rust, with a small Python adapter that runs inside KiCad's own Python.
 
+An independent project, not affiliated with or endorsed by the KiCad project. The routing is a proposal: check it before
+you order a board (see [Limits](#limits-know-them-before-you-rely-on-it)).
+
 - **Octilinear A\*** on a 0.05 mm grid (0°/45°/90°), with bend costs, so tracks come out straight and without zig-zags.
   Tracks start and end at the pad centre.
 - **PathFinder negotiated congestion.** All nets are routed, overlaps are allowed at first and then get dearer every
@@ -15,7 +18,12 @@ It is a grid router written in Rust, with a small Python adapter that runs insid
 - **Kept copper zones** on routed layers, polygon rule areas (also those inside footprints), pads at any angle.
 - **Large boards.** Up to `batch` nets (default 4) are searched at the same time, in the last pass one per core. The
   number of threads never changes the result: the same input gives the same board on every machine. Memory is estimated first and kept under a limit.
-- **Optional, off by default:** preferred direction per layer, fan-out vias for plane nets, bus bundles, a limit on
+- **Rules for single connections** (`rules`): which layers, how many vias and how much track may join some pads, or in
+  which order the pads of a net are joined. A connection that cannot keep its rule stays open and says why.
+- **Pours are checked.** After the zones are filled, every pad of a pour net that does not hang on the main area is
+  reported as open. Optional stitching (`stitch`) joins the areas with vias and loose pads with tracks.
+- **Changes to a routed board** (`--update`): copper that still fits the nets and rules stays, only the rest is routed.
+- **Optional, off by default:** wider tracks where there is room (`widen`), preferred direction per layer, fan-out vias for plane nets, bus bundles, a limit on
   broadside coupling, length rules, pin swapping.
 - **Last pass.** When everything is routed, each net is taken out alone and routed again with all other copper fixed.
   The new way is kept only if it is cheaper, until nothing improves. This removes detours a net took early for a
@@ -38,8 +46,10 @@ All design rules come from your KiCad project. Nothing is typed in twice.
 
 | Path | What |
 |---|---|
-| `router/` | the router (Rust), with `tests/run_tests.py` (30 feature tests, with negative controls), `tests/test_adapter.py` (a generated KiCad board through the adapter and DRC) and `tests/test_keep.py` (KiCad round trip of locked copper) |
+| `router/` | the router (Rust), with `tests/run_tests.py` (48 feature tests, most with a negative control), `tests/test_adapter.py` and `tests/test_pours.py` (generated KiCad boards through the adapter and DRC) and `tests/test_keep.py` (KiCad round trip of locked copper) |
 | `kicad/board_route.py` | the adapter: board → router input → route → tracks and vias back into the board, zones refilled |
+| `kicad/pours.py` | which pads of a pour net hang together, and where stitching vias could go |
+| `kicad/update.py` | `--update`: which copper no longer fits a changed board |
 | `kicad/project_rules.py` | reads the rules from `.kicad_pro` / `.kicad_dru` and your `router.json`, and writes the rule report |
 | `kicad/variants.py` | the variant runner |
 | `kicad/refine.py` | the last pass again on a finished routing, with several cost weightings |
@@ -47,6 +57,7 @@ All design rules come from your KiCad project. Nothing is typed in twice.
 | `kicad/router.default.json` | default router preferences; copy it next to your board as `router.json` |
 | `bench/` | `gen_big.py` (synthetic large board), `check_out.py` (geometry check of a result, independent of the router) |
 | `tools/make_dist.sh` | packs sources, adapter, docs and a binary for this machine into `build/dist/sxroute-<version>.zip` |
+| `tools/third_party.py` | the licences of the libraries in the binary, for the package |
 | `CHANGELOG.md` | what changed between versions |
 | `docs/` | audit reports (German); not in the package |
 
@@ -64,7 +75,7 @@ All design rules come from your KiCad project. Nothing is typed in twice.
 
 ```bash
 cd router && cargo build --release && cd ..
-python3 router/tests/run_tests.py router/target/release/sxroute     # 30 feature tests, all should PASS
+python3 router/tests/run_tests.py router/target/release/sxroute     # 48 feature tests, all should PASS
 
 KP=/Applications/KiCad/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3
 cp kicad/router.default.json /path/to/project/router.json             # then adapt it, see below
@@ -95,8 +106,9 @@ Options of `board_route.py`:
 | `--grid`, `--iterations`, `--via-cost` | override the values from `router.json` |
 | `--layer-cost 1,1,1.3` | cost factor per routed layer, e.g. a dearer bottom layer that carries the ground pour |
 | `--keep locked` | what stays as fixed copper: `locked` (default), `all`, `none`, `classes:Clock,Power`, `nets:FILE` (one name per line) |
+| `--update` | for a routed board after a change of schematic, placement or rules: tracks of a renamed net take the new name; tracks on a pad of another net or in a DRC error are released, with the rests that dangle then; only what is open is routed. Locked copper is never released, only named. `<out>.update.json` lists the released and the new pieces. A board without a change (and without DRC errors) keeps exactly its copper |
 | `--mem-limit 8` | memory limit in GB |
-| `--timeout 3600` | seconds per routing |
+| `--timeout 3600` | seconds per routing; over it, the run ends with the best state it has. Ctrl-C does the same, a second Ctrl-C ends at once |
 | `--drc` | run `kicad-cli pcb drc` on the result (zones refilled) and print errors and unconnected items |
 | `--plot` | open connections as SVG, congestion per layer as JSON and PNG, and for every open net who holds its way |
 | `--off pathfinder,ripup,shove,pulltight,pairs` | switch features off (for comparisons) |
@@ -113,13 +125,13 @@ Options of `board_route.py`:
 | net → class assignment | asked from KiCad itself: patterns with wildcards, direct assignments, several classes on one net |
 | diff-pair width and gap | the net class of the pair (`diff_pair_width`, `diff_pair_gap`) |
 | minimum clearance, edge clearance, hole clearance, hole-to-hole, minimum track/via/drill/annular ring | `.kicad_pro`, Board Setup → Constraints |
-| custom rules | `.kicad_dru`: rules without a condition, rules with `A.NetClass == '…'` for clearance and track width, and hole to board edge |
+| custom rules | `.kicad_dru`: rules without a condition; clearances and track widths with a condition on net names and net classes (`A.NetName == '*_HV' && !(B.NetClass == 'HV')`, also `hasNetclass()`, `\|\|`, brackets, `*` and `?`); hole to board edge |
 | board outline | the closed outline on `Edge.Cuts` |
 
 For distances, the stricter of Board Setup and the rule file is used. A router that is stricter than DRC never
 causes a DRC error. For via-size minimums the rule file overrides Board Setup, as in KiCad.
 
-Rules the reader does not understand are listed as "ignored" in the rule report, never dropped silently.
+Rules the reader does not understand are named in a warning and listed as "ignored" in the rule report.
 Silkscreen and courtyard rules don't concern routing and are skipped. A net class whose via or track lies below the
 minimums stops the adapter before routing.
 
@@ -139,13 +151,33 @@ minimums stops the adapter before routing.
 | `mem_limit` | GB |
 | `expand_limit` | how far one search may go (states, default 6,000,000). Higher finds more on large, full boards and takes longer |
 | `layer_dir`, `dir_cost` | preferred direction per layer, e.g. `{"In2.Cu": "h", "In3.Cu": "v"}` |
-| `fanout` | `{"nets": ["GND"], "max": 1.5, "vias": [[0.45, 0.3]]}`: a via for every SMD pad of these nets, smaller sizes as fallback; pads without one are listed |
+| `fanout` | `{"nets": ["GND"], "max": 1.5, "vias": [[0.45, 0.3]]}`: a via for every SMD pad of these nets, smaller sizes as fallback. Pads that copper already joins to a via are left alone, vias stay clear of all pads of the net except those in `in_pad` (e.g. `["U2.9"]`, a thermal pad); pads without a via are listed |
+| `stitch` | `{"nets": ["GND"], "pitch": 2.54, "vias": [[0.5, 0.3]]}`: stitching for nets of `unrouted_nets` after routing: a via per square of `pitch` mm where two layers have filled area (0: none), one for every loose area (smaller sizes as fallback), then tracks to pads that are still loose |
+| `rules` | limits for single connections, see [below](#rules-for-single-connections) |
+| `widen` | `{"nets": ["5V*"], "classes": ["Power"], "max": 1.5}`: finished tracks grow as wide as the clearances allow |
 | `bundles` | `"auto"` or `[{"nets": ["CPU_A*"], "gap": 0.15}]`: buses routed side by side in pin order |
 | `broadside` | `{"layers": [["In2.Cu", "In3.Cu"]], "max_run": 10, "cost": 2}`: limits tracks on top of each other |
 | `lengths` | `[{"ends": ["U1.5", "U3.2"], "max_length": 60}]`, or with `ref_ends` and `tol` a match to another net |
 | `swap_groups` | `[{"pads": ["U7.2", "U7.5"], "linked": [["U7.3", "U7.6"]]}]`: exchangeable pins; result in `<out>.swaps.csv`, the netlist is not changed |
 | `grid`, `iterations`, `via_cost` | router defaults |
+| `chain` | chained rip-up for boards the negotiation leaves open: at most this many nets are routed again (400; 2000 to 4000 for a dense board, 0: off) |
+| `chain_stall`, `chain_time` | the chain ends after this many nets without a new best state (150, 0: never), or after so many seconds (0: no limit; the result then depends on the computer) |
 | `variants` | weight ranges, score weights and duplicate threshold of the variant runner |
+
+### Rules for single connections
+
+```json
+"rules": [
+  {"pads": ["U1.5", "Y1.1", "C49.1"], "layers": ["F.Cu"], "max_vias": 0, "max_length": 8, "first": true},
+  {"net": "5V", "chain": ["U3.2", "C20.1", "J4.3"]}
+]
+```
+
+- `layers`, `max_vias`, `max_length` (mm) hold for all the track that joins the `pads`. Without pads they hold for the
+  whole `net`. If no way keeps them, the connection stays open and the reason is printed.
+- `chain` joins the pads in this order, each track from pad to pad, so that the current passes the capacitor first.
+- `first` routes the net before the others. It is not fixed: other nets can still move it.
+- Rules also work for pads of a net that is left to the pours, e.g. the ground pin of a crystal.
 
 ## Variant runner
 
@@ -207,10 +239,14 @@ lengths are in mm. Exit code 2 means the input is not usable (the message names 
 | `pads[].drill` | diameter of a round hole in the middle of the pad, 0 = none |
 | `pads[].axis` | `[half length, half width, ux, uy]` for a pad at another angle; `ref` names its part |
 | `keepouts[]` | `{layer (null = all), poly, holes, tracks, vias}`, or a box `x0, y0, x1, y1` |
-| `fixed` | `{segments: [{net, layer, width, a, b}], vias: [{net, x, y, dia, drill, layers}]}`: existing copper that stays |
+| `fixed` | `{segments: [{net, layer, width, a, b}], vias: [{net, x, y, dia, drill, layers}]}`: existing copper that stays; `join`: pads and pieces of a net with the same number count as joined |
 | `zones[]` | `{net, layer, outline, holes, policy: keep/yield}` |
 | `layer_dir[]`, `dir_cost` | `any`, `h` or `v` per layer |
-| `fanout` | `{nets, max, vias: [[dia, drill]]}` |
+| `fanout` | `{nets, max, vias: [[dia, drill]], in_pad, skip}` (`in_pad`, `skip`: pad indices) |
+| `rules[]` | `{pads or net, chain, layers, max_vias, max_length, first}` (indices) |
+| `clearances[]` | `{a: [nets], b: [nets], min}`: clearance between two groups of nets |
+| `stitch[]` | `{net, spots: [[x, y]], vias: [[dia, drill]]}`: after routing one via at the first spot that is legal |
+| `widen[]` | `{net, max}` |
 | `bundles[]` | `{nets, order: auto/fixed, gap}`; `bundle_cross`: cost of a crossing inside a bundle |
 | `broadside` | `{layers: [[i, j]], max_run, cost}` |
 | `lengths[]` | `{net, ends, max_length, reference, ref_ends, tol}` |
@@ -220,6 +256,8 @@ lengths are in mm. Exit code 2 means the input is not usable (the message names 
 | `pairs[]` | `{p, n, gap, max_skew, ends_p, ends_n}` (net and pad indices) |
 | `iterations`, `seed`, `order` | optional net-index order for round 1 |
 | tuning | `bend45`, `bend90`, `near_cost`, `layer_cost[]`, `pair_weight` |
+| `chain` | before the repair: an open net takes the cheapest way through other nets, every net in that way is taken out (large nets only where they are in the way) and waits its turn; the state with the fewest open pads is kept. At most this many nets are routed again, 0: off |
+| `chain_stall`, `chain_time`, `time_limit` | end of the chain, see above; seconds for the whole run. Over `time_limit`, and after SIGINT or SIGTERM, the router finishes at once with legal copper; nets that are not done are reported as open |
 | `refine`, `refine_rip` | last pass: each net alone on a more direct way with everything else fixed (on); also move the nets in its way (off) |
 | `start` | a finished routing to improve: only the last pass runs |
 | `direct` | pad pairs that stay joined by track without a via |
@@ -229,6 +267,7 @@ lengths are in mm. Exit code 2 means the input is not usable (the message names 
 
 | Field | What |
 |---|---|
+| `version` | of the router; outside a release with the git state (`0.5.0+1a2b3c4-dirty`) |
 | `segments[]` | `{net, layer, width, a, b}` |
 | `vias[]` | `{net, x, y, dia, drill}` |
 | `unrouted` | `[[net, pad index], …]` |
@@ -236,8 +275,12 @@ lengths are in mm. Exit code 2 means the input is not usable (the message names 
 | `pairs[]` | `{p, n, len_p, len_n, skew, bumps}`; an open member has length −1, `skew` is null then |
 | `unrouted_copper` | open pieces of fixed copper |
 | `fanout_failed`, `bundles`, `broadside`, `lengths`, `swaps`, `layer_dir_share` | results of the optional features |
+| `rules[]` | `{net, pads, length, vias, ok, why}`, measured on the finished copper |
+| `closed_by[]` | `{net, pad, by: [{kind, net, pad, x, y, distance}]}`: for a pad that fixed things close in, what stands around it (pads, tracks, vias, the router's own fan-out, zones, rule areas, board edge) |
+| `stitch_failed` | entries of `stitch` without a via |
+| `open_pour` | `[[net, pad index], …]`, added by the adapter: pads that do not hang on the main area of their pour |
 | `blocked_by`, `congestion` | with `diagnostics: true` |
-| `stats` | rip-ups, shoves, pull-tight gain, times, threads, memory estimate; `hopeless`: open pads closed in by fixed things, which no other seed can connect |
+| `stats` | rip-ups, shoves, pull-tight gain, times, threads, memory estimate; `hopeless`: open pads closed in by fixed things, which no other seed can connect; `stopped`, `chain_end`: why a run or the chain ended early |
 | `trouble` | per net, how often it was in a conflict |
 
 ## Measurements
@@ -254,6 +297,10 @@ Version 0.4.0, Apple silicon, 8 cores, 24 GB, seed 0, one try, default settings:
 Both versions make exactly the same copper on these four. The time is saved in the last pass, which now uses all cores
 and therefore more memory; `threads` or `mem_limit` keep it lower.
 
+A dense 160 × 100 mm board with 2 layers, 231 routed nets and 990 pads (version 0.5.0, with fan-out and stitching for
+GND): 160 to 215 s per try, memory estimate 5.3 GB. The first two tries left 2 pads open, the third none; KiCad's DRC then
+found no error and nothing unconnected, GND included.
+
 The synthetic 180 × 110 mm board (4 routed layers, 345 nets, 846 pads, BGA) took 73 min and 2.45 GB with version 0.2.0
 on a busy machine, and 22 pads stayed open. It has not been measured since.
 
@@ -261,7 +308,9 @@ on a busy machine, and 22 pads stayed open. It has not been measured since.
 
 **Routing**
 - Through vias only: no blind, buried or micro vias.
-- Pour nets (GND) are not routed. On a 2-layer board the pours connect them; add stitching vias yourself.
+- Pour nets (GND) are not routed with the others. On a 2-layer board signal tracks cut the pour; a dearer layer
+  (`--layer-cost 1,1.6`) keeps one side whole, but nothing in the search looks at the pour itself. What is cut off is
+  joined by `stitch` afterwards or reported.
 - Fan-out vias for plane nets are placed only for the nets in `fanout`. Pads where none fits are listed: do those by
   hand.
 
@@ -270,9 +319,11 @@ on a busy machine, and 22 pads stayed open. It has not been measured since.
   one member must cross the other through two vias. Whether the router finds such a solution depends on the order.
 - The number of nets routed together (`batch`) matters more there than the seed. This is why `board_route.py` changes
   both when it tries again (`--retries`). A pad can still stay open: it is listed then.
+- Fan-out vias stay out of the pads of their own net. At fine-pitch parts that costs room, and a dense board can need
+  more tries.
 
 **Multilayer and size**
-- Tested on 2-, 4- and 6-layer boards of 86 × 60 mm and on a synthetic 180 × 110 mm board, see [Measurements](#measurements).
+- Tested on 2-, 4- and 6-layer boards of 86 × 60 mm, a dense 2-layer board of 160 × 100 mm and a synthetic 180 × 110 mm board, see [Measurements](#measurements).
 - A coarse search leads long nets on large boards. It can miss a way that a full search would find.
 - The variant runner gives each variant `--timeout` seconds (default 240).
 
@@ -286,8 +337,7 @@ on a busy machine, and 22 pads stayed open. It has not been measured since.
 
 **Rules**
 - Bundles follow the neighbour where that is worth it, not everywhere; the fan-in at the pins is free.
-- Custom `.kicad_dru` rules with complex conditions (layers, footprints, areas) are listed as ignored, not
-  applied.
+- Custom `.kicad_dru` rules with other conditions (layers, footprints, areas) are listed as ignored, not applied.
 
 **Your responsibility**
 - The result is a proposal. Check it in KiCad: DRC, connectivity, critical loops and return paths. The router knows
@@ -295,4 +345,8 @@ on a busy machine, and 22 pads stayed open. It has not been measured since.
 
 ## License
 
-MIT, see `LICENSE`.
+MIT, see [LICENSE](LICENSE). Contributions are welcome under the same licence, see [CONTRIBUTING](CONTRIBUTING.md).
+
+The binary contains the Rust standard library and a few crates under the MIT licence; their texts are in the package
+(`THIRD-PARTY-LICENSES.txt`). KiCad is a separate program under the GPL and not part of this project: the adapter runs in
+KiCad's Python and starts the router as a process of its own. "KiCad" is used here only to say what sxroute works with.

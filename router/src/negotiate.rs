@@ -3,6 +3,7 @@
 use crate::board::*;
 use crate::geom::*;
 use crate::input::*;
+use crate::raster::*;
 use crate::util::*;
 
 /// where the negotiation ended
@@ -219,10 +220,16 @@ impl Router {
         let mut routes = vec![Route::default(); nn];
         let mut nego = self.negotiate(order, &mut routes);
         self.stats.t_negotiate = self.elapsed();
-        if nego.conflicts > 0 {
+        if self.halted() {
+            self.lift_conflicts(&nego.order, &mut routes);
+            nego.conflicts = 0;
+        } else if nego.conflicts > 0 {
             self.route_strict(&mut nego, &mut routes);
         }
         let Negotiated { order, pf, conflicts: mut last_cf, rounds, .. } = nego;
+        if self.inp.ripup && self.inp.chain > 0 {
+            self.chain(&order, &mut routes);
+        }
         if self.inp.ripup || self.inp.shove {
             self.repair(&order, &mut routes, pf);
             last_cf = self.conflicts(&routes).len();
@@ -242,6 +249,7 @@ impl Router {
             self.stats.pulltight_gain = self.pull_tight_final(&mut routes, None);
             self.stats.stubs_removed += self.remove_stubs(&mut routes, None);
         }
+        self.stats.stubs_removed += self.clean_taps(&mut routes, None);
         if self.inp.refine {
             self.refine(&mut routes);
         }
@@ -261,7 +269,14 @@ impl Router {
         for v in &st.vias {
             routes[v.net as usize].vias.push([v.x, v.y]);
         }
+        routes.iter_mut().for_each(Route::drop_doubles);
         self.report_split(&mut routes);
+        if self.inp.ripup && self.inp.chain > 0 {
+            let order = self.net_order();
+            self.chain(&order, &mut routes);
+            self.stats.stubs_removed += self.remove_stubs(&mut routes, None);
+        }
+        self.stats.stubs_removed += self.clean_taps(&mut routes, None);
         if self.inp.refine {
             self.refine(&mut routes);
         }
@@ -282,7 +297,8 @@ impl Router {
                 let bx = ps.iter().map(|p| p[0]).fold(f64::MIN, f64::max) - ps.iter().map(|p| p[0]).fold(f64::MAX, f64::min);
                 let by = ps.iter().map(|p| p[1]).fold(f64::MIN, f64::max) - ps.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
                 rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (-self.inp.nets[n].priority, bx + by, if self.inp.seed == 0 { 0 } else { rng >> 33 }, n)
+                let first = self.rules_of[n].iter().any(|&r| self.inp.rules[r].first);
+                (-self.inp.nets[n].priority - if first { 1e9 } else { 0.0 }, bx + by, if self.inp.seed == 0 { 0 } else { rng >> 33 }, n)
             })
             .collect();
         key.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.2.cmp(&b.2)).then(a.1.partial_cmp(&b.1).unwrap()));
@@ -353,7 +369,7 @@ impl Router {
             // nets whose boxes overlap get in each other's way unseen: at most four of them together, two in late
             // rounds (sixteen at once made the conflicts grow again on a full 180 x 110 mm board)
             let crowd = if it <= 8 { 3 } else { 1 };
-            while !todo.is_empty() {
+            while !todo.is_empty() && !self.halted() {
                 let batch = self.pick_batch(&todo, size, crowd, &boxes, &foes);
                 todo.retain(|n| !batch.contains(n));
                 let rs = self.route_batch(&batch, routes, pf, false);
@@ -420,7 +436,8 @@ impl Router {
                     eprintln!("   {} {} <-> {} {}", self.inp.nets[a].name, at(a, i), self.inp.nets[b].name, at(b, j));
                 }
             }
-            if cf.is_empty() {
+            if cf.is_empty() || self.halted() {
+                dirty = d;
                 break;
             }
             // the round with the fewest nets in trouble is where the strict phase starts from
@@ -537,23 +554,8 @@ impl Router {
         let bad: Vec<usize> = if nego.rounds == 0 {
             nego.order.clone()
         } else {
-            let mut foes: Vec<FxSet<usize>> = vec![FxSet::default(); nn];
             let mut out: Vec<usize> = (0..nn).filter(|&n| nego.dirty.contains(&n) && !routes[n].unrouted.is_empty()).collect();
-            for (a, _, b, j) in self.conflicts(routes) {
-                if j == usize::MAX - 1 || a == b {
-                    out.push(a);
-                } else {
-                    foes[a].insert(b);
-                    foes[b].insert(a);
-                }
-            }
-            loop {
-                let left = |n: usize| if out.contains(&n) { 0 } else { foes[n].iter().filter(|m| !out.contains(m)).count() };
-                match (0..nn).map(|n| (left(n), std::cmp::Reverse(n))).max() {
-                    Some((c, std::cmp::Reverse(n))) if c > 0 => out.push(n),
-                    _ => break,
-                }
-            }
+            self.add_conflicting(&mut out, routes);
             let pm: Vec<usize> = out.iter().filter_map(|&n| self.partner[n]).collect();
             out.extend(pm);
             out.sort_unstable();
@@ -568,11 +570,361 @@ impl Router {
         }
         for &n in &nego.order {
             if bad.contains(&n) {
-                let r = self.route_one(n, routes, nego.pf, true);
+                let r = if self.halted() { self.ripped(n) } else { self.route_one(n, routes, nego.pf, true) };
                 routes[n] = r;
             }
         }
         nego.conflicts = self.conflicts(routes).len();
+    }
+
+    /// add nets to `out` until no two others are in conflict, the ones in most conflicts first
+    fn add_conflicting(&self, out: &mut Vec<usize>, routes: &[Route]) {
+        let nn = routes.len();
+        let mut foes: Vec<FxSet<usize>> = vec![FxSet::default(); nn];
+        for (a, _, b, j) in self.conflicts(routes) {
+            if j == usize::MAX - 1 || a == b {
+                out.push(a);
+            } else {
+                foes[a].insert(b);
+                foes[b].insert(a);
+            }
+        }
+        loop {
+            let left = |n: usize| if out.contains(&n) { 0 } else { foes[n].iter().filter(|m| !out.contains(m)).count() };
+            match (0..nn).map(|n| (left(n), std::cmp::Reverse(n))).max() {
+                Some((c, std::cmp::Reverse(n))) if c > 0 => out.push(n),
+                _ => break,
+            }
+        }
+    }
+
+    /// stopped in the middle of the negotiation: nets in conflict lose their copper, nets not routed yet count as open
+    fn lift_conflicts(&self, order: &[usize], routes: &mut [Route]) {
+        let mut out = Vec::new();
+        self.add_conflicting(&mut out, routes);
+        for &n in order {
+            if out.contains(&n) || (routes[n].segs.is_empty() && routes[n].vias.is_empty()) {
+                routes[n] = self.ripped(n);
+            }
+        }
+    }
+
+    /// Chained rip-up. `repair` accepts a move only when it helps at once; in a dense field the way out often needs a
+    /// row of moves that each open as many pads as they close. Here the open net takes the cheapest way through
+    /// other nets' copper, every net in that way is taken out and waits its turn, and the contested cells get dearer,
+    /// so the nets spread out instead of swapping places. The copper is legal after every step.
+    fn chain(&mut self, order: &[usize], routes: &mut Vec<Route>) {
+        use std::collections::VecDeque;
+        if !self.conflicts(routes).is_empty() {
+            return;
+        }
+        let live = |me: &Self, r: &[Route]| -> usize { r.iter().enumerate().map(|(n, x)| me.open_live(n, x)).sum() };
+        let mut queue: VecDeque<usize> = order.iter().copied().filter(|&n| self.open_live(n, &routes[n]) > 0).collect();
+        let start = live(self, routes);
+        let mut best = (start, routes.to_vec());
+        let mut cur = routes.to_vec();
+        let (mut steps, mut back, mut gained) = (0, 0, 0);
+        let t0 = self.elapsed();
+        let mut tries = vec![0usize; cur.len()]; // turns in a row that left the net open
+        let (mut duel, mut rounds) = ((usize::MAX, usize::MAX), 0); // two nets that only rip each other, and for how long
+        while steps < self.inp.chain && !self.halted() {
+            if self.inp.chain_stall > 0 && steps - gained >= self.inp.chain_stall {
+                self.stats.chain_end = "stall";
+                break;
+            }
+            if self.inp.chain_time > 0.0 && self.elapsed() - t0 > self.inp.chain_time {
+                self.stats.chain_end = "time";
+                break;
+            }
+            let Some(f) = queue.pop_front() else {
+                // nothing waits, but some net gave up: start over from the best state with what was learned
+                back += 1;
+                if back > CHAIN_BACK || best.0 == 0 {
+                    break;
+                }
+                cur = best.1.clone();
+                queue = order.iter().copied().filter(|&n| self.open_live(n, &cur[n]) > 0).collect();
+                if queue.is_empty() {
+                    break; // what is open is not among the nets of this run
+                }
+                let k = back % queue.len();
+                queue.rotate_left(k);
+                tries.fill(0);
+                continue;
+            };
+            steps += 1;
+            let mut tmp = cur.clone();
+            tmp[f] = if cur[f].segs.is_empty() || self.partner[f].is_some() || !self.rules_of[f].is_empty() {
+                self.route_one(f, &cur, CHAIN_PRICE, false)
+            } else {
+                self.route_rest(f, &cur, CHAIN_PRICE, false)
+            };
+            self.remove_stubs(&mut tmp, Some(f));
+            let rest = self.open_live(f, &tmp[f]);
+            if !self.split_terms(f, &tmp[f]).is_empty() || (rest > 0 && !cur[f].segs.is_empty()) {
+                // a kept piece only grazes a pad (that does not count as joined), or the kept pieces do not all meet:
+                // the net is routed as a whole
+                let whole = self.route_one(f, &cur, CHAIN_PRICE, false);
+                if !self.split_terms(f, &tmp[f]).is_empty() || self.open_live(f, &whole) < rest {
+                    tmp[f] = whole;
+                }
+            }
+            let mut out: Vec<usize> = Vec::new();
+            let mut cut: FxSet<(usize, bool, usize)> = FxSet::default();
+            let mut fixed = false;
+            let mut at = None; // where this net meets the others
+            for (a, i, b, j) in self.conflicts_with(&tmp, Some(f)) {
+                if j == usize::MAX - 1 {
+                    fixed |= a == f;
+                    continue;
+                }
+                let (mine, other, theirs) = if a == f { (i, b, j) } else { (j, a, i) };
+                self.bump_contest(&tmp[f], mine, &tmp[other], theirs);
+                at = at.or_else(|| tmp[f].segs.get(mine).map(|s| mul(add(s.a, s.b), 0.5))).or_else(|| tmp[f].vias.first().copied());
+                if theirs == usize::MAX {
+                    // a via conflict does not say which via: all of them near this copper
+                    let hits = self.vias_near(&tmp[other], &tmp[f], mine);
+                    cut.extend(hits.into_iter().map(|v| (other, true, v)));
+                } else {
+                    cut.insert((other, false, theirs));
+                }
+                if !out.contains(&other) {
+                    out.push(other);
+                }
+            }
+            if self.inp.verbose {
+                let nm: Vec<&str> = out.iter().map(|&b| self.inp.nets[b].name.as_str()).collect();
+                eprintln!(
+                    "chain {steps} [{:.1} s] {} rips {nm:?}{}",
+                    self.elapsed(),
+                    self.inp.nets[f].name,
+                    if fixed { " FIXED" } else { "" }
+                );
+            }
+            if fixed {
+                // the smoothed way touches something fixed: another turn, with the others moved meanwhile
+                queue.push_back(f);
+                continue;
+            }
+            let meets = if out.len() == 1 { (f.min(out[0]), f.max(out[0])) } else { (usize::MAX, usize::MAX) };
+            rounds = if out.len() == 1 && meets == duel { rounds + 1 } else { 0 };
+            duel = meets;
+            if let (true, Some(c)) = (rounds >= CHAIN_DUEL, at) {
+                // the two only throw each other out: everything around the spot gives way and is laid again after them
+                rounds = 0;
+                for (b, rt) in tmp.iter().enumerate().filter(|(b, _)| *b != f) {
+                    let n0 = cut.len();
+                    cut.extend(
+                        rt.segs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| dist_pt_seg(c[0], c[1], s.a[0], s.a[1], s.b[0], s.b[1]) < CHAIN_AREA)
+                            .map(|(k, _)| (b, false, k)),
+                    );
+                    cut.extend(rt.vias.iter().enumerate().filter(|(_, v)| norm(sub(**v, c)) < CHAIN_AREA).map(|(k, _)| (b, true, k)));
+                    if cut.len() > n0 && !out.contains(&b) {
+                        out.push(b);
+                    }
+                }
+            }
+            for b in out.clone() {
+                // the members of a pair, or of a bundle, follow each other's copper
+                for m in self.partner[b].into_iter().chain((0..cur.len()).filter(|&m| self.leader[m].is_some_and(|l| l.0 == b))) {
+                    if m != f && !out.contains(&m) {
+                        out.push(m);
+                    }
+                }
+            }
+            for &b in &out {
+                tmp[b] = if self.terms[b].len() > CHAIN_WHOLE && self.partner[b].is_none() && self.rules_of[b].is_empty() {
+                    // a net with many pads loses only the pieces in the way
+                    let mut left = Route::default();
+                    left.segs
+                        .extend(tmp[b].segs.iter().enumerate().filter(|(k, _)| !cut.contains(&(b, false, *k))).map(|(_, s)| s.clone()));
+                    left.vias.extend(tmp[b].vias.iter().enumerate().filter(|(k, _)| !cut.contains(&(b, true, *k))).map(|(_, v)| *v));
+                    self.pieces(b, left).0
+                } else {
+                    self.ripped(b)
+                };
+                if !queue.contains(&b) {
+                    queue.push_back(b);
+                }
+            }
+            cur = tmp;
+            let open = live(self, &cur);
+            if self.open_live(f, &cur[f]) == 0 {
+                tries[f] = 0;
+            } else if tries[f] < CHAIN_TRIES {
+                // not all of it found a way: another turn, with the others moved meanwhile
+                tries[f] += 1;
+                queue.push_back(f);
+            }
+            if self.inp.progress && steps % 50 == 0 {
+                eprintln!("[{:7.1} s] chain {steps}: {open} pads open, {} nets waiting, best {}", self.elapsed(), queue.len(), best.0);
+            }
+            if open < best.0 {
+                best = (open, cur.clone());
+                back = 0;
+                gained = steps;
+                if open == 0 {
+                    break;
+                }
+            } else if open > best.0 + CHAIN_DRIFT {
+                // too far off: back to the best state, with what was learned about the contested cells and another
+                // net first
+                back += 1;
+                cur = best.1.clone();
+                queue = order.iter().copied().filter(|&n| self.open_live(n, &cur[n]) > 0).collect();
+                let k = back % queue.len().max(1);
+                queue.rotate_left(k);
+                tries.fill(0);
+            }
+        }
+        self.stats.chain_steps += steps;
+        self.stats.chain_gain += start - best.0;
+        if self.inp.verbose && start > 0 {
+            eprintln!("chained rip-up: {steps} nets routed again, open pads {start} -> {}", best.0);
+        }
+        *routes = best.1;
+    }
+
+    /// Vias of `b` too close to copper `i` of `a` (all of them when `a`'s own item is a via)
+    fn vias_near(&self, b: &Route, a: &Route, i: usize) -> Vec<usize> {
+        (0..b.vias.len())
+            .filter(|&k| {
+                let v = b.vias[k];
+                match a.segs.get(i) {
+                    Some(s) => dist_pt_seg(v[0], v[1], s.a[0], s.a[1], s.b[0], s.b[1]) < self.reach,
+                    None => a.vias.iter().any(|u| norm(sub(*u, v)) < 2.0 * self.reach),
+                }
+            })
+            .collect()
+    }
+
+    /// What is left of a net after a cut: copper that still holds a pad stays, loose copper goes. Returns the net's
+    /// route and its terminals with the copper as part of them, numbered as if
+    /// `left` stood at the end of `inp.fixed`.
+    fn pieces(&mut self, n: usize, left: Route) -> (Route, Vec<Terminal>) {
+        let (s0, v0) = (self.inp.fixed.segments.len(), self.inp.fixed.vias.len());
+        let (vd, vdr) = (self.vdia(n), self.vdrill(n));
+        for g in &left.segs {
+            self.fsegs_of[n].push(self.inp.fixed.segments.len());
+            self.inp.fixed.segments.push(FixedSeg { net: n as i64, layer: g.l, width: g.w, a: g.a, b: g.b, join: None });
+        }
+        for v in &left.vias {
+            self.fvias_of[n].push(self.inp.fixed.vias.len());
+            self.inp.fixed.vias.push(FixedVia { net: n as i64, x: v[0], y: v[1], dia: vd, drill: vdr, layers: Vec::new(), join: None });
+        }
+        let mut terms = self.build_terms(n);
+        self.fsegs_of[n].retain(|&i| i < s0);
+        self.fvias_of[n].retain(|&i| i < v0);
+        terms.retain(|t| !t.pads.is_empty() || t.fsegs.iter().any(|&i| i < s0) || t.fvias.iter().any(|&i| i < v0));
+        let wn = self.inp.nets[n].width;
+        let mut rt = Route::default();
+        for t in &mut terms {
+            // a piece with full-width copper is joined at full width
+            t.width = t.fsegs.iter().map(|&i| self.inp.fixed.segments[i].width).fold(t.width, f64::max).min(wn);
+            rt.segs.extend(t.fsegs.iter().filter(|&&i| i >= s0).map(|&i| left.segs[i - s0].clone()));
+            rt.vias.extend(t.fvias.iter().filter(|&&i| i >= v0).map(|&i| left.vias[i - v0]));
+        }
+        // open is every pad outside the piece with the most pads
+        let main = (0..terms.len()).max_by_key(|&k| (self.terms_in(n, &terms[k]).len(), std::cmp::Reverse(k)));
+        rt.unrouted = (0..terms.len()).filter(|&k| Some(k) != main).flat_map(|k| self.terms_in(n, &terms[k])).collect();
+        self.inp.fixed.segments.truncate(s0);
+        self.inp.fixed.vias.truncate(v0);
+        (rt, terms)
+    }
+
+    /// the net's own terminals inside a piece (terminal with kept copper)
+    fn terms_in(&self, n: usize, piece: &Terminal) -> Vec<usize> {
+        let inside = |t: &Terminal| match (t.pads.first(), t.fsegs.first(), t.fvias.first()) {
+            (Some(p), _, _) => piece.pads.contains(p),
+            (_, Some(s), _) => piece.fsegs.contains(s),
+            (_, _, Some(v)) => piece.fvias.contains(v),
+            _ => false,
+        };
+        (0..self.terms[n].len()).filter(|&k| inside(&self.terms[n][k])).collect()
+    }
+
+    /// Join the pieces of net n: its copper in `routes` stays and counts as part of the terminals
+    fn route_rest(&mut self, n: usize, routes: &[Route], pf: f32, strict: bool) -> Route {
+        // the obstacle rasters are built before the kept copper is put among the fixed things
+        self.prep(&[n], routes);
+        let (kept, terms) = self.pieces(n, routes[n].clone());
+        let (s0, v0) = (self.inp.fixed.segments.len(), self.inp.fixed.vias.len());
+        // `pieces` numbered the copper of the uncut route: the same list goes back for the search
+        let (vd, vdr) = (self.vdia(n), self.vdrill(n));
+        self.inp.fixed.segments.extend(routes[n].segs.iter().map(|g| FixedSeg {
+            net: n as i64,
+            layer: g.l,
+            width: g.w,
+            a: g.a,
+            b: g.b,
+            join: None,
+        }));
+        self.inp.fixed.vias.extend(routes[n].vias.iter().map(|v| FixedVia {
+            net: n as i64,
+            x: v[0],
+            y: v[1],
+            dia: vd,
+            drill: vdr,
+            layers: Vec::new(),
+            join: None,
+        }));
+        let own = std::mem::replace(&mut self.terms[n], terms);
+        let dead = self.dead[n].take();
+        let mut rt = self.route_one(n, routes, pf, strict);
+        let terms = std::mem::replace(&mut self.terms[n], own);
+        self.dead[n] = dead;
+        self.inp.fixed.segments.truncate(s0);
+        self.inp.fixed.vias.truncate(v0);
+        rt.unrouted = rt.unrouted.iter().flat_map(|&t| self.terms_in(n, &terms[t])).collect();
+        rt.segs.extend(kept.segs);
+        rt.vias.extend(kept.vias);
+        // the way into a kept piece can repeat a bit of it, once more in every turn of the net
+        rt.drop_doubles();
+        rt
+    }
+
+    /// a net without copper: every pad but the first is open
+    fn ripped(&self, n: usize) -> Route {
+        Route { unrouted: (1..self.terms[n].len()).collect(), ..Route::default() }
+    }
+
+    /// make the cells dearer where net copper `a` (segment or via) meets copper `b` of another net
+    fn bump_contest(&mut self, a: &Route, i: usize, b: &Route, j: usize) {
+        let near = |p: [f64; 2]| match b.segs.get(j) {
+            Some(s) => dist_pt_seg(p[0], p[1], s.a[0], s.a[1], s.b[0], s.b[1]) < self.reach,
+            None => true,
+        };
+        let mut hit: Vec<usize> = Vec::new();
+        match a.segs.get(i) {
+            Some(s) => {
+                let steps = (seg_len(s) / self.g).ceil().max(1.0) as usize;
+                for t in 0..=steps {
+                    let f = t as f64 / steps as f64;
+                    let p = [s.a[0] + f * (s.b[0] - s.a[0]), s.a[1] + f * (s.b[1] - s.a[1])];
+                    if let (true, Some(c)) = (near(p), self.cell(p[0], p[1])) {
+                        hit.push(s.l * self.nx * self.ny + c);
+                    }
+                }
+            }
+            // a via: the copper of the other net makes room next time
+            None => {
+                if let Some(s) = b.segs.get(j) {
+                    for p in [s.a, s.b, mul(add(s.a, s.b), 0.5)] {
+                        if let Some(c) = self.cell(p[0], p[1]) {
+                            hit.push(s.l * self.nx * self.ny + c);
+                        }
+                    }
+                }
+            }
+        }
+        hit.sort_unstable();
+        hit.dedup();
+        for k in hit {
+            self.hist[k] += CHAIN_BUMP;
+        }
     }
 
     /// repair: a net with pads left finds its wish path (other copper only a cost);
@@ -586,6 +938,9 @@ impl Router {
                 break;
             }
             for f in failed {
+                if self.halted() {
+                    return;
+                }
                 self.free_way(f, order, routes, pf);
             }
         }

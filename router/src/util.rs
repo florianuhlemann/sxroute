@@ -1,4 +1,32 @@
-//! Fast hash without extra crates, union-find.
+//! Fast hash without extra crates, union-find, the wish to stop.
+
+/// set by the first interrupt or terminate signal: the router ends its work and writes what it has
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn stop_asked() -> bool {
+    STOP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// From now on the first SIGINT or SIGTERM only asks for the end; a second one ends the process at once.
+/// (Elsewhere than on Unix the signals keep their usual effect, `time_limit` works everywhere.)
+#[cfg(unix)]
+pub(crate) fn listen_for_stop() {
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    const SIG_DFL: usize = 0;
+    extern "C" fn on_signal(sig: i32) {
+        STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: signal() may be called from a signal handler
+        unsafe { signal(sig, SIG_DFL) };
+    }
+    for sig in [2, 15] {
+        // SAFETY: SIGINT and SIGTERM exist on every Unix, the handler only touches an atomic and calls signal()
+        unsafe { signal(sig, on_signal as extern "C" fn(i32) as usize) };
+    }
+}
+#[cfg(not(unix))]
+pub(crate) fn listen_for_stop() {}
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Fx(pub(crate) u64);

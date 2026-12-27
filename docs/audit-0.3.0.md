@@ -60,7 +60,7 @@ deutliche Zeitverschwendung, **niedrig** = Wartbarkeit.
 | `ASG` (direkte Zuordnung `netclass_assignments`) | Power, 0,6 mm | Default, 0,2 mm |
 
 Versorgungsnetze werden also ohne Hinweis zu dünn geroutet. DRC meldet das nicht zwingend, denn die Klassenbreite ist
-dort kein Mindestmaß.
+dort kein Mindestmaß. Boards, deren Muster exakte Namen sind, sind nicht betroffen.
 
 **K2: Platinenkontur.** Der Adapter gibt nur das umschließende Rechteck weiter. Auf dem C-förmigen Testboard lief ein
 Netz quer durch den Ausschnitt (DRC: `copper_edge_clearance`, Abstand 0). Dazu zieht der Adapter fest 0,05 mm für die
@@ -180,7 +180,7 @@ Alle Befunde sind in Version 0.4.0 bearbeitet (Stand 2026-12-23).
 | T1, T2 | Entfernt; die Werte der unbenutzten Felder sind Konstanten | Kupfer bitgleich |
 | S1, S2 | Clippy ohne Warnung, `rustfmt.toml`, gemeinsame Funktionen. Eine Clippy-Regel (`needless_range_loop`) ist begründet abgeschaltet | `cargo clippy -- -D warnings` |
 | S3 | 14 Dateien statt einer; `run()` und `main()` in benannte Schritte zerlegt | Kupfer bitgleich |
-| S4 | 5 neue Routertests (30), 7 Unit-Tests in Rust, 12 Python-Tests, ein KiCad-Testboard, CI-Datei | alle bestanden; die CI lief noch nicht |
+| S4 | 5 neue Routertests (30), 7 Unit-Tests in Rust, 12 Python-Tests, ein KiCad-Testboard, CI-Datei | alle bestanden, auch in der CI |
 | S5, S6 | `LICENSE` (MIT, „the sxroute authors“); Build-Fehler im Paketskript sichtbar | Paket gebaut und ausgepackt getestet |
 | D1, D2 | README, CHANGELOG und Kommentare berichtigt | |
 

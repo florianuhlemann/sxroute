@@ -57,6 +57,28 @@ class Rules(unittest.TestCase):
         r = self.load(dru='(rule a (constraint clearance (min 0.2mm)))\n(rule b (constraint edge_clearance (min 0.1mm)))')
         self.assertEqual((r["global"]["clearance"], r["global"]["edge_clearance"]), (0.2, 0.3))
 
+    def test_conditions_on_nets(self):
+        x, y = ("SW_PH", ["Power"]), ("/SENSE1", ["Sense", "Default"])
+        for cond, want in (("A.NetName == '*_ph' && (B.NetName == '/SENSE1' || B.NetName == '/SENSE2')", True), ("A.NetName == 'SW_PH'", True),
+                           ("A.NetClass != 'Power'", False), ("!(A.NetClass == 'Power') || B.NetClass == 'Default'", True),
+                           ("A.hasNetclass('Power') && B.hasNetclass('X')", False), ("'SW_??' == A.NetName", True), ("A.NetName == 'SW[_]PH'", False)):
+            self.assertEqual(PR.net_condition(cond)[0](x, y), want, cond)
+        for cond in ("", "A.Type == 'Via'", "A.NetName ==", "A.NetName == 'x' &&", "(A.NetName == 'x'", "A.NetName == B.NetName", "A.NetName == 'x' B"):
+            self.assertIsNone(PR.net_condition(cond), cond)
+
+    def test_rules_with_net_names(self):
+        r = self.load(dru="(rule hv (constraint clearance (min 0.6mm)) (condition \"A.NetName == '/HV*'\"))"
+                          "(rule wide (constraint track_width (min 0.5mm)) (condition \"A.NetName == '/HV1'\"))"
+                          "(rule apart (constraint clearance (min 1mm)) (condition \"A.NetName == 'S?' && B.NetName == 'S?'\"))"
+                          "(rule odd (constraint clearance (min 1mm)) (condition \"A.Layer == 'F.Cu'\"))")
+        vals = {"width": 0.2, "clearance": 0.15}
+        PR.assign_nets(r, {n: (["Default"], vals) for n in ("/HV1", "/HV2", "S1", "S2", "S3", "X")})
+        self.assertEqual([(r["nets"][n]["clearance"], r["nets"][n]["width"]) for n in ("/HV1", "/HV2", "X")], [(0.6, 0.5), (0.6, 0.2), (0.15, 0.2)])
+        got = PR.between_nets(r, sorted(r["nets"]))
+        pairs = sorted(tuple(sorted((a, b))) for q in got for a in q["a"] for b in q["b"])
+        self.assertEqual((pairs, {q["min"] for q in got}), ([("S1", "S2"), ("S1", "S3"), ("S2", "S3")], {1.0}))
+        self.assertEqual([n for n, _ in r["ignored"]], ["odd"])
+
     def test_class_minimum_reaches_every_net_of_the_class(self):
         r = self.load(dru="(rule a (constraint clearance (min 0.4mm)) (condition \"A.NetClass == 'HV'\"))", classes=[dict(CLASS, name="HV")])
         vals = {"width": 0.6, "clearance": 0.15}

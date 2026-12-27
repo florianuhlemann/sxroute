@@ -3,6 +3,7 @@
 use crate::board::*;
 use crate::geom::*;
 use crate::raster::*;
+use crate::rules::*;
 use crate::util::*;
 
 impl Router {
@@ -242,7 +243,10 @@ impl Router {
         win: [usize; 4],
         limit: usize,
         corr: &[bool],
+        lim: &Limits,
+        wt: Weights,
     ) -> Option<Vec<(usize, usize)>> {
+        let pf = pf * wt.soft;
         let ncell = self.nx * self.ny;
         let ntx = self.nx.div_ceil(TILE);
         // broadside: the facing layers of each layer, and the price (rising with the overlap price)
@@ -277,14 +281,15 @@ impl Router {
         let b45 = self.inp.bend45 as f32;
         let b90 = self.inp.bend90 as f32;
         let (x0, y0, gg, nx) = (self.x0, self.y0, self.g, self.nx);
-        let via_c = self.inp.via.as_ref().map_or(0.0, |v| v.cost);
-        let lcost: Vec<f32> = (0..self.nl).map(|l| self.layer_cost(l) as f32).collect();
+        let via_c = self.inp.via.as_ref().map_or(0.0, |v| v.cost) * wt.via;
+        let hist_c = 0.5 * wt.soft;
+        let lcost: Vec<f32> = (0..self.nl).map(|l| if wt.soft < 1.0 { 1.0 } else { self.layer_cost(l) as f32 }).collect();
         let pairw = self.inp.pair_weight as f32;
-        let near_c = self.inp.near_cost as f32;
+        let near_c = self.inp.near_cost as f32 * wt.soft;
         let dpen: Vec<f32> = (0..self.nl * 8)
             .map(|k| {
                 let (di, dj) = DIRS[k % 8];
-                self.dir_pen(k / 8, di as f64, dj as f64) as f32
+                self.dir_pen(k / 8, di as f64, dj as f64) as f32 * wt.soft
             })
             .collect();
         // many goal boxes: their common bounding box (still a lower bound)
@@ -342,6 +347,9 @@ impl Router {
         // track direction at source cells: leaving along the track costs 0, at 45 deg 0, at 90 deg (a T) bend90
         let mut src_dir: FxMap<u32, usize> = FxMap::default();
         for &(c, l, td) in sources {
+            if lim.layers & (1u64 << l) == 0 {
+                continue;
+            }
             let (i, j) = (c % nx, c / nx);
             let sl = sc.slot(pg.page(l, i, j));
             let q = Pages::local(i, j);
@@ -449,6 +457,9 @@ impl Router {
                     continue;
                 }
                 let k2 = l * ncell + nj * nx + ni;
+                if !lim.avoid.is_empty() && lim.avoid.contains(&(k2 as u32)) {
+                    continue;
+                }
                 let mut broad = 0.0;
                 if !faces[l].is_empty() && faces[l].iter().any(|&lp| rs.broad_at(lp, ni, nj, nd)) {
                     if self.broad_hard {
@@ -469,9 +480,10 @@ impl Router {
                 let nearc = if cell[NEAR] > 0 || cell[SNEAR] > 0 { near_c } else { 0.0 };
                 let gf = if !rs.guide.is_empty() && rs.guide.contains(&(k2 as u32)) { 1.0 / (1.0 + pairw) } else { 1.0 };
                 // the coupling discount applies to the length only, never to overlap, history or near-clearance costs
-                let cost = step * lcost[l] * (gf + dpen[l * 8 + nd] + nearc + if occ > 0 { pf } else { 0.0 } + 0.5 * self.hist[k2] + broad)
-                    + extra
-                    + mate;
+                let cost =
+                    step * lcost[l] * (gf + dpen[l * 8 + nd] + nearc + if occ > 0 { pf } else { 0.0 } + hist_c * self.hist[k2] + broad)
+                        + extra
+                        + mate;
                 let ng = gc + cost;
                 let sl2 = sc.slot(pg.page(l, ni, nj));
                 let q2 = Pages::local(ni, nj);
@@ -485,13 +497,13 @@ impl Router {
             sc.pages[slot].left[q] |= mark;
             // via: change layer here (the first arrival is the cheapest)
             if let Some(v) = &via {
-                if self.nl > 1 && d != NONE && !sc.pages[slot].via[q] {
+                if self.nl > 1 && wt.vias && d != NONE && !sc.pages[slot].via[q] {
                     sc.pages[slot].via[q] = true;
                     let vc = rs.via_ij(ci, cj);
                     if vc[VHARD] == 0 && !(strict && vc[VSOFT] > 0) {
-                        let ng = gc + v.cost as f32 + if vc[VSOFT] > 0 { pf * v.dia as f32 } else { 0.0 };
+                        let ng = gc + via_c as f32 + if vc[VSOFT] > 0 { pf * v.dia as f32 } else { 0.0 };
                         for l2 in 0..self.nl {
-                            if l2 == l || rs.cell_ij(l2, ci, cj)[HARD] > 0 {
+                            if l2 == l || lim.layers & (1u64 << l2) == 0 || rs.cell_ij(l2, ci, cj)[HARD] > 0 {
                                 continue;
                             }
                             let sl2 = sc.slot(pg.page(l2, ci, cj));
@@ -660,6 +672,127 @@ impl Router {
         v
     }
 
+    /// One search from the tree to the nearest goal: first in a window around both, then in wider ones, along a corridor
+    /// when it gets too large. Also tells that the whole board was searched with only fixed things in the way.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seek(
+        &self,
+        sc: &mut Scratch,
+        view: &View,
+        srcs: &[(usize, usize, usize)],
+        goal: &FxSet<u32>,
+        rects: &[([f64; 4], u64)],
+        job: &Job,
+        lim: &Limits,
+        wt: Weights,
+    ) -> (Option<Vec<(usize, usize)>>, bool) {
+        if goal.is_empty() || srcs.is_empty() {
+            return (None, false);
+        }
+        let (pf, strict) = (job.pf, job.strict);
+        // search window: the bounding box of sources and goals plus a margin, widened when the search fails
+        let ncell = self.nx * self.ny;
+        let (mut i0, mut j0, mut i1, mut j1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        for c in srcs.iter().map(|s| s.0).chain(goal.iter().map(|&k| k as usize % ncell)) {
+            let (i, j) = (c % self.nx, c / self.nx);
+            i0 = i0.min(i);
+            j0 = j0.min(j);
+            i1 = i1.max(i);
+            j1 = j1.max(j);
+        }
+        let span = (i1 - i0).max(j1 - j0) as f64 * self.g;
+        let m0 = WINDOW_MARGIN.max(0.25 * span);
+        let mults: &[f64] = if self.inp.window_widen { &[1.0, 4.0, 1e9] } else { &[1.0] };
+        let whole = [0, 0, self.nx - 1, self.ny - 1];
+        let mut path = None;
+        for &mult in mults {
+            let m = ((m0 * mult / self.g).ceil()).min(1e7) as usize;
+            let win = [i0.saturating_sub(m), j0.saturating_sub(m), (i1 + m).min(self.nx - 1), (j1 + m).min(self.ny - 1)];
+            sc.searches += 1;
+            let ca = self.inp.corridor_after;
+            let first = if ca == 0 { self.inp.expand_limit } else { self.inp.expand_limit.min(ca) };
+            path = self.astar(sc, view, srcs, goal, rects, pf, strict, win, first, &[], lim, wt);
+            if sc.limit_hit && ca > 0 {
+                // too many states: find the way on coarse tiles first, then search only along it
+                sc.corridors += 1;
+                let way = self.coarse(view, srcs, goal, rects, pf, strict);
+                for wide in [4, 12] {
+                    if let (None, Some(way)) = (&path, &way) {
+                        let corr = self.corridor(way, wide);
+                        path = self.astar(sc, view, srcs, goal, rects, pf, strict, whole, self.inp.expand_limit, &corr, lim, wt);
+                    }
+                }
+                if path.is_none() && !strict && self.inp.expand_limit > first {
+                    path = self.astar(sc, view, srcs, goal, rects, pf, strict, whole, self.inp.expand_limit, &[], lim, wt);
+                }
+                sc.limit_hits += path.is_none() as usize;
+                // all of this looked at the whole board: a wider window would only repeat it
+                break;
+            }
+            sc.limit_hits += sc.limit_hit as usize;
+            // widen only when the window itself was exhausted, not when the search ran into its limit
+            if path.is_some() || sc.limit_hit || win == whole {
+                return (path.clone(), path.is_none() && !sc.limit_hit && !strict && win == whole);
+            }
+            sc.widened += 1;
+        }
+        (path, false)
+    }
+
+    /// A grid path becomes copper of net n: layer runs with vias between them, straightened, ends on the pad centres.
+    /// Returns the cells of the new tracks, with their direction
+    pub(crate) fn lay_path(
+        &self,
+        n: usize,
+        view: &View,
+        path: &[(usize, usize)],
+        w: f64,
+        straighten: bool,
+        rt: &mut Route,
+    ) -> Vec<(usize, usize, usize)> {
+        let mut new = Vec::new();
+        // split into layer runs; vias at changes
+        let mut runs: Vec<(usize, Vec<usize>)> = Vec::new();
+        for &(c, l) in path {
+            match runs.last_mut() {
+                Some((rl, v)) if *rl == l => v.push(c),
+                _ => {
+                    if let Some((_, v)) = runs.last() {
+                        let (x, y) = self.xy(*v.last().unwrap());
+                        rt.vias.push([x, y]);
+                    }
+                    runs.push((l, vec![c]));
+                }
+            }
+        }
+        let nruns = runs.len();
+        for (ri_, (l, run)) in runs.into_iter().enumerate() {
+            if run.len() < 2 {
+                continue;
+            }
+            let pts = self.corners(&run);
+            let pts = if self.inp.pulltight && straighten { self.pull_tight(view, l, &pts) } else { pts };
+            let mut mm: Vec<[f64; 2]> = pts.iter().map(|p| [self.x0 + p.0 as f64 * self.g, self.y0 + p.1 as f64 * self.g]).collect();
+            self.snap_run(n, l, &mut mm, ri_ == 0, ri_ + 1 == nruns);
+            Self::drop_micro_jogs(&mut mm, 3.0 * self.g, 2.0 * self.g);
+            for w2 in mm.windows(2) {
+                let (a, b) = (w2[0], w2[1]);
+                rt.segs.push(Seg { l, w, a, b });
+                // nearest of the 8 directions (the snapped end piece may be a few degrees off)
+                let d = (((b[1] - a[1]).atan2(b[0] - a[0]) / std::f64::consts::FRAC_PI_4).round() as i64).rem_euclid(8) as usize;
+                let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+                let k = (len / self.g).round().max(1.0) as usize;
+                for t in 0..=k {
+                    let f = t as f64 / k as f64;
+                    if let Some(c) = self.cell(a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])) {
+                        new.push((c, l, d % 4));
+                    }
+                }
+            }
+        }
+        new
+    }
+
     /// Route net n against `routes` (its own entry there is ignored). Also returns which terminals are closed in by
     /// fixed things and cannot be reached in any order.
     pub(crate) fn route_net(&self, sc: &mut Scratch, n: usize, routes: &[Route], pf: f32, strict: bool) -> (Route, Vec<bool>) {
@@ -670,7 +803,6 @@ impl Router {
             return (rt, vec![false; terms.len()]);
         }
         let ncell = self.nx * self.ny;
-        let (c_n, pc_n) = (self.inp.nets[n].clearance, self.pcls(n as i64));
         // this net's view of the shared rasters
         let widths = self.widths(n);
         let mut tp = std::mem::take(&mut sc.tp);
@@ -683,12 +815,12 @@ impl Router {
         while tp.len() < widths.len() {
             tp.push(Patch::default());
         }
-        let tks: Vec<usize> = widths.iter().map(|&w| self.find_tkey(c_n, pc_n, w)).collect();
+        let tks: Vec<usize> = widths.iter().map(|&w| self.find_tkey(self.tkey_of(n, w))).collect();
         for (k, &ki) in tks.iter().enumerate() {
             self.patch_t(ki, n, &mut tp[k]);
         }
         let vi = if self.inp.via.is_some() && self.nl > 1 {
-            let vi = self.find_vkey(c_n, self.vdia(n), self.vdrill(n));
+            let vi = self.find_vkey(self.vkey_of(n));
             self.patch_v(vi, n, &mut vp);
             Some(vi)
         } else {
@@ -720,16 +852,54 @@ impl Router {
                 self.closed_in(&mut sc.marks, n, &views)
             }
         };
-        let alive: Vec<usize> = (0..terms.len()).filter(|&t| !dead[t]).collect();
+        let job = Job { n, terms: &terms, pf, strict };
+        // the connections that rules ask for come first; a pad they cannot reach stays open, with all that hangs on it
+        let joined = if self.rules_of[n].iter().any(|&r| !self.inp.rules[r].pads.is_empty()) {
+            let guide = self.guide_cells(n, wn, routes);
+            let views = |w: f64| {
+                let k = widths.iter().position(|x| (x - w).abs() < 1e-9).unwrap();
+                View {
+                    pg: self.pg,
+                    t: &self.tkeys[tks[k]],
+                    tp: &tp[k],
+                    v: vi.map(|v| (&self.vkeys[v], &vp)),
+                    guide: &guide,
+                    mates: &mates,
+                    b: self
+                        .inp
+                        .broadside
+                        .as_ref()
+                        .map(|_| (&self.broad, &bp, (w / 2.0 / self.g).round() as i32, (w / 2.0 / self.g / SQ2).round() as i32)),
+                    ncell,
+                }
+            };
+            self.route_rules(sc, &job, &views, &mut dead, &mut rt)
+        } else {
+            Joined { comp: (0..terms.len()).collect(), copper: vec![Vec::new(); terms.len()], failed: Vec::new() }
+        };
+        let shut_out = |t: usize| joined.failed.iter().any(|&f| joined.comp[f] == joined.comp[t]);
+        let alive: Vec<usize> = (0..terms.len()).filter(|&t| !dead[t] && !shut_out(t)).collect();
         let pick =
             |v: &[usize]| v.iter().copied().max_by(|&a, &b| self.term_weight(&terms[a]).partial_cmp(&self.term_weight(&terms[b])).unwrap());
-        let root = pick(&alive).unwrap_or_else(|| pick(&(0..terms.len()).collect::<Vec<_>>()).unwrap());
-        rt.unrouted.extend((0..terms.len()).filter(|&t| dead[t] && t != root));
+        // the root is one of the widest terminals: a pad that needs full width must find full-width copper to join, and
+        // a root narrowed by its neighbours (a fine-pitch pin) would shut all of them out
+        let wide: Vec<usize> =
+            alive.iter().copied().filter(|&t| terms[t].width > alive.iter().map(|&u| terms[u].width).fold(0.0, f64::max) - 1e-9).collect();
+        let root = pick(&wide).unwrap_or_else(|| pick(&(0..terms.len()).collect::<Vec<_>>()).unwrap());
+        let main = joined.members(root);
+        rt.unrouted = (0..terms.len()).filter(|t| !main.contains(t) && (dead[*t] || shut_out(*t))).collect();
         // every cell of the root terminal's copper is a source
-        let mut sources = self.term_cells(&terms[root], wn);
+        let mut sources: Vec<(usize, usize, usize)> = main.iter().flat_map(|&t| self.term_cells(&terms[t], wn)).collect();
         // power copper only: the sources the power pads may connect to
         let mut power_sources = sources.clone();
-        let mut left: Vec<usize> = alive.iter().copied().filter(|&t| t != root).collect();
+        let add_copper =
+            |all: &mut Vec<(usize, usize, usize)>, power: &mut Vec<(usize, usize, usize)>, cu: &[(usize, usize, usize, f64)]| {
+                all.extend(cu.iter().map(|c| (c.0, c.1, c.2)));
+                power.extend(cu.iter().filter(|c| c.3 > wn - 1e-9).map(|c| (c.0, c.1, c.2)));
+            };
+        add_copper(&mut sources, &mut power_sources, &joined.copper[joined.comp[root]]);
+        let mut lim = self.net_limits(n);
+        let mut left: Vec<usize> = alive.iter().copied().filter(|t| !main.contains(t)).collect();
         loop {
             if left.is_empty() {
                 break;
@@ -750,6 +920,15 @@ impl Router {
                     owner.entry(k).or_insert(t);
                 }
                 rects.extend(self.term_rects(&terms[t]));
+                for &(c, l, _, cw) in &joined.copper[joined.comp[t]] {
+                    if cw > w - 1e-9 {
+                        let k = (l * ncell + c) as u32;
+                        goal.insert(k);
+                        owner.entry(k).or_insert(t);
+                        let (x, y) = self.xy(c);
+                        rects.push(([x, y, x, y], 1u64 << l));
+                    }
+                }
             }
             let guide = self.guide_cells(n, w, routes);
             let view = View {
@@ -767,15 +946,6 @@ impl Router {
                 ncell,
             };
             let srcs = if is_power { &power_sources } else { &sources };
-            // search window: the bounding box of sources and goals plus a margin, widened when the search fails
-            let (mut i0, mut j0, mut i1, mut j1) = (usize::MAX, usize::MAX, 0usize, 0usize);
-            for c in srcs.iter().map(|s| s.0).chain(goal.iter().map(|&k| k as usize % ncell)) {
-                let (i, j) = (c % self.nx, c / self.nx);
-                i0 = i0.min(i);
-                j0 = j0.min(j);
-                i1 = i1.max(i);
-                j1 = j1.max(j);
-            }
             // other nets' copper as walls: a goal or the tree already walled in is found by a short flood, not by
             // searching the whole board
             if strict {
@@ -800,47 +970,10 @@ impl Router {
                     continue;
                 }
             }
-            let mut path = None;
-            if !goal.is_empty() && !srcs.is_empty() {
-                let span = (i1 - i0).max(j1 - j0) as f64 * self.g;
-                let m0 = WINDOW_MARGIN.max(0.25 * span);
-                let mults: &[f64] = if self.inp.window_widen { &[1.0, 4.0, 1e9] } else { &[1.0] };
-                let whole = [0, 0, self.nx - 1, self.ny - 1];
-                for &mult in mults {
-                    let m = ((m0 * mult / self.g).ceil()).min(1e7) as usize;
-                    let win = [i0.saturating_sub(m), j0.saturating_sub(m), (i1 + m).min(self.nx - 1), (j1 + m).min(self.ny - 1)];
-                    sc.searches += 1;
-                    let ca = self.inp.corridor_after;
-                    let first = if ca == 0 { self.inp.expand_limit } else { self.inp.expand_limit.min(ca) };
-                    path = self.astar(sc, &view, srcs, &goal, &rects, pf, strict, win, first, &[]);
-                    if sc.limit_hit && ca > 0 {
-                        // too many states: find the way on coarse tiles first, then search only along it
-                        sc.corridors += 1;
-                        let way = self.coarse(&view, srcs, &goal, &rects, pf, strict);
-                        for wide in [4, 12] {
-                            if let (None, Some(way)) = (&path, &way) {
-                                let corr = self.corridor(way, wide);
-                                path = self.astar(sc, &view, srcs, &goal, &rects, pf, strict, whole, self.inp.expand_limit, &corr);
-                            }
-                        }
-                        if path.is_none() && !strict && self.inp.expand_limit > first {
-                            path = self.astar(sc, &view, srcs, &goal, &rects, pf, strict, whole, self.inp.expand_limit, &[]);
-                        }
-                        sc.limit_hits += path.is_none() as usize;
-                        // all of this looked at the whole board: a wider window would only repeat it
-                        break;
-                    }
-                    sc.limit_hits += sc.limit_hit as usize;
-                    // widen only when the window itself was exhausted, not when the search ran into its limit
-                    if path.is_some() || sc.limit_hit || win == [0, 0, self.nx - 1, self.ny - 1] {
-                        if path.is_none() && !sc.limit_hit && !strict && win == [0, 0, self.nx - 1, self.ny - 1] {
-                            // the whole board was searched with only fixed things in the way: hopeless for good
-                            group.iter().for_each(|&t| dead[t] = true);
-                        }
-                        break;
-                    }
-                    sc.widened += 1;
-                }
+            let (path, hopeless) = self.connect(sc, &view, &job, srcs, &goal, &rects, &lim);
+            if hopeless {
+                // only fixed things are in the way: for good
+                group.iter().for_each(|&t| dead[t] = true);
             }
             let path = match path {
                 Some(p) => p,
@@ -852,56 +985,27 @@ impl Router {
             };
             let (gc, gl) = *path.last().unwrap();
             let reached = owner[&((gl * ncell + gc) as u32)];
-            // split into layer runs; vias at changes
-            let mut runs: Vec<(usize, Vec<usize>)> = Vec::new();
-            for &(c, l) in &path {
-                match runs.last_mut() {
-                    Some((rl, v)) if *rl == l => v.push(c),
-                    _ => {
-                        if let Some((_, v)) = runs.last() {
-                            let (x, y) = self.xy(*v.last().unwrap());
-                            rt.vias.push([x, y]);
-                        }
-                        runs.push((l, vec![c]));
-                    }
-                }
-            }
-            let nruns = runs.len();
-            for (ri_, (l, run)) in runs.into_iter().enumerate() {
-                if run.len() < 2 {
-                    continue;
-                }
-                let pts = self.corners(&run);
-                let pts = if self.inp.pulltight { self.pull_tight(&view, l, &pts) } else { pts };
-                let mut mm: Vec<[f64; 2]> = pts.iter().map(|p| [self.x0 + p.0 as f64 * self.g, self.y0 + p.1 as f64 * self.g]).collect();
-                self.snap_run(n, l, &mut mm, ri_ == 0, ri_ + 1 == nruns);
-                Self::drop_micro_jogs(&mut mm, 3.0 * self.g, 2.0 * self.g);
-                for w2 in mm.windows(2) {
-                    let (a, b) = (w2[0], w2[1]);
-                    rt.segs.push(Seg { l, w, a, b });
-                    // the new copper becomes part of the tree
-                    // nearest of the 8 directions (the snapped end piece may be a few degrees off)
-                    let d = (((b[1] - a[1]).atan2(b[0] - a[0]) / std::f64::consts::FRAC_PI_4).round() as i64).rem_euclid(8) as usize;
-                    let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-                    let k = (len / self.g).round().max(1.0) as usize;
-                    for t in 0..=k {
-                        let f = t as f64 / k as f64;
-                        if let Some(c) = self.cell(a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])) {
-                            sources.push((c, l, d % 4));
-                            if is_power {
-                                power_sources.push((c, l, d % 4));
-                            }
-                        }
-                    }
-                }
-            }
-            for (c, l, d) in self.term_cells(&terms[reached], wn) {
-                sources.push((c, l, d));
+            // the new copper becomes part of the tree
+            let (s0, v0) = (rt.segs.len(), rt.vias.len());
+            for c in self.lay_path(n, &view, &path, w, true, &mut rt) {
+                sources.push(c);
                 if is_power {
-                    power_sources.push((c, l, d));
+                    power_sources.push(c);
                 }
             }
-            left.retain(|&p| p != reached);
+            lim.len -= rt.segs[s0..].iter().map(seg_len).sum::<f64>();
+            lim.vias = lim.vias.saturating_sub(rt.vias.len() - v0);
+            // and with the terminal everything that the rules joined to it
+            for u in joined.members(reached) {
+                for c in self.term_cells(&terms[u], wn) {
+                    sources.push(c);
+                    if is_power {
+                        power_sources.push(c);
+                    }
+                }
+                left.retain(|&p| p != u);
+            }
+            add_copper(&mut sources, &mut power_sources, &joined.copper[joined.comp[reached]]);
         }
         sc.tp = tp;
         sc.vp = vp;

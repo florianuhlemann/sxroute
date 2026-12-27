@@ -1,4 +1,4 @@
-# everything that needs no KiCad; the KiCad tests (router/tests/test_adapter.py, test_keep.py) run by hand
+# everything that needs no KiCad; the KiCad tests (router/tests/test_adapter.py, test_pours.py, test_keep.py) run by hand
 name: ci
 on:
   push:
@@ -9,7 +9,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: cargo fmt --check
         working-directory: router
       - run: cargo clippy --locked -- -D warnings

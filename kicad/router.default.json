@@ -31,9 +31,25 @@
   "fanout": {
     "nets": [],
     "max": 1.5,
+    "vias": [],
+    "in_pad": []
+  },
+  "_fanout": "every SMD pad of these nets (e.g. [\"GND\", \"+3V3\"]) gets a via on a stub of at most `max` mm before signal routing; `vias`: smaller sizes [[dia, drill], ...] tried where the class via does not fit (drills under the project minimum or 0.3 mm are dropped); `in_pad`: pads that may have the via inside, e.g. the thermal pad \"U2.9\" (elsewhere vias stay clear of every pad of the net). Pads that existing copper already joins to a via are left alone. Empty nets: off",
+  "stitch": {
+    "nets": [],
+    "pitch": 2.54,
     "vias": []
   },
-  "_fanout": "every SMD pad of these nets (e.g. [\"GND\", \"+3V3\"]) gets a via on a stub of at most `max` mm before signal routing; `vias`: smaller sizes [[dia, drill], ...] tried where the class via does not fit (drills under the project minimum or 0.3 mm are dropped). Empty nets: off",
+  "_stitch": "nets left to the pours (e.g. [\"GND\"]) that get stitching vias after routing: one per square of `pitch` mm where two layers have filled area (0: none), one for each loose area, and tracks to pads that are still loose. `vias`: smaller sizes for loose areas. Empty nets: off (loose pads are reported all the same)",
+  "rules": [],
+  "_rules": "limits that hold while routing: [{\"pads\": [\"U1.5\", \"Y1.1\"], \"layers\": [\"F.Cu\"], \"max_vias\": 0, \"max_length\": 8, \"first\": true}, {\"net\": \"5V\", \"chain\": [\"U3.2\", \"C20.1\", \"J4.3\"]}]. `pads`: joined with each other within the limits, or left open with the reason; without pads: the whole `net`. `chain`: joined in this order. `first`: before the other nets. Also for pads of unrouted_nets",
+  "widen": {
+    "nets": [],
+    "classes": [],
+    "max": 1.5
+  },
+  "_widen": "finished tracks of these nets (patterns with *) and net classes grow as wide as the clearances allow, up to `max` mm",
+
   "bundles": [],
   "_bundles": "buses routed as a unit: \"auto\" groups by name (at least 4 of CPU_A0, CPU_A1, ... / SD_DQ0 ...), or a list: [{\"nets\": [\"CPU_A*\"], \"gap\": 0.15, \"order\": \"auto\"}] (names or patterns with *; order auto: along the source part's pins, fixed: as listed; gap: default the class clearance). []: off",
   "lengths": [],
@@ -45,6 +61,11 @@
   "grid": 0.05,
   "iterations": 40,
   "via_cost": 1.5,
+  "chain": 400,
+  "_chain": "chained rip-up for boards the negotiation leaves open: at most this many nets are routed again, each pushing others out of its way; 0: off. 2000 and more for a dense board",
+  "chain_stall": 150,
+  "chain_time": 0,
+  "_chain_stall": "the chain ends after this many nets without a new best state (0: never) or after chain_time seconds (0: no limit; the result then depends on the speed of the computer)",
   "variants": {
     "similar": 0.85,
     "ranges": {

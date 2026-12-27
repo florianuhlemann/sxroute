@@ -3,6 +3,7 @@
 use crate::geom::*;
 use crate::input::*;
 use crate::raster::*;
+use crate::rules::*;
 use crate::util::*;
 
 #[derive(Clone, PartialEq)]
@@ -19,6 +20,29 @@ pub(crate) struct Route {
     pub(crate) vias: Vec<[f64; 2]>,
     /// terminals (indices into the net's terminal list) that could not be connected
     pub(crate) unrouted: Vec<usize>,
+}
+
+impl Route {
+    /// the same track or via twice in one net is of no use to anybody (a track counts the same in both directions)
+    pub(crate) fn drop_doubles(&mut self) {
+        let mut k = 0;
+        while k < self.segs.len() {
+            let s = &self.segs[k];
+            let twin =
+                |t: &Seg| t.l == s.l && t.w >= s.w - 1e-9 && ((same(t.a, s.a) && same(t.b, s.b)) || (same(t.a, s.b) && same(t.b, s.a)));
+            if self.segs[..k].iter().any(twin) {
+                self.segs.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        let mut seen: Vec<[f64; 2]> = Vec::new();
+        self.vias.retain(|v| {
+            let new = !seen.iter().any(|u| same(*u, *v));
+            seen.push(*v);
+            new
+        });
+    }
 }
 
 pub(crate) struct Router {
@@ -72,11 +96,32 @@ pub(crate) struct Router {
     pub(crate) gen_seg0: usize,
     pub(crate) gen_via0: usize,
     pub(crate) fanout_failed: Vec<(usize, usize)>,
+    /// rules between two nets: the group of each net and the clearance between two groups
+    pub(crate) group_of: Vec<usize>,
+    pub(crate) group_clr: Vec<Vec<f64>>,
+    /// rules on each net, and for each net the one of the input (rules split nets that are left to the pours)
+    pub(crate) rules_of: Vec<Vec<usize>>,
+    pub(crate) input_net: Vec<usize>,
+    pub(crate) stitch_failed: Vec<usize>,
 }
 
 pub(crate) const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 /// at most this many blocking nets are ripped up for one failed net
 pub(crate) const RIPUP_K: usize = 3;
+/// chained rip-up: price of running through another net's copper (per mm), and what a contested cell gains each time
+pub(crate) const CHAIN_PRICE: f32 = 20.0;
+pub(crate) const CHAIN_BUMP: f32 = 2.0;
+/// more open pads than this above the best state: back to it
+pub(crate) const CHAIN_DRIFT: usize = 25;
+/// a net with at most this many terminals is ripped up whole, a larger one only where it is in the way
+pub(crate) const CHAIN_WHOLE: usize = 3;
+/// chained rip-up: turns in a row a net may stay open before it is left alone
+pub(crate) const CHAIN_TRIES: usize = 6;
+/// chained rip-up: starts from the best state in a row without a gain before it gives up
+pub(crate) const CHAIN_BACK: usize = 40;
+/// chained rip-up: turns two nets may only rip each other before everything within CHAIN_AREA mm gives way
+pub(crate) const CHAIN_DUEL: usize = 6;
+pub(crate) const CHAIN_AREA: f64 = 2.0;
 /// at most this many grid steps sideways per shove
 pub(crate) const SHOVE_STEPS: usize = 40;
 /// cap of the present-overlap price in the negotiation (beyond it A* only searches the whole board for nothing)
@@ -89,7 +134,17 @@ pub(crate) const MIN_GAIN: f64 = 0.3;
 pub(crate) const MAX_PAGES: usize = 1 << 18;
 
 impl Router {
-    pub(crate) fn new(inp: Input) -> Router {
+    pub(crate) fn new(mut inp: Input) -> Router {
+        let input_net = split_rule_nets(&mut inp);
+        let mut rules_of = vec![Vec::new(); inp.nets.len()];
+        for (i, r) in inp.rules.iter().enumerate() {
+            let n = r.pads.first().map_or_else(|| r.net.unwrap(), |&p| inp.pads[p].net as usize);
+            rules_of[n].push(i);
+        }
+        for n in (0..inp.nets.len()).filter(|&n| !rules_of[n].is_empty()) {
+            // moved sideways a track gets longer
+            inp.nets[n].shovable = false;
+        }
         let g = inp.grid;
         let [x0, y0, x1, y1] = inp.outline;
         let nx = ((x1 - x0) / g).round() as usize + 1;
@@ -161,6 +216,8 @@ impl Router {
             fvia_bk.insert([v.x - v.dia / 2.0, v.y - v.dia / 2.0, v.x + v.dia / 2.0, v.y + v.dia / 2.0], i as u32);
         }
         let maxc = inp.nets.iter().map(|n| n.clearance.max(n.pref_clearance.unwrap_or(0.0))).fold(0.0f64, f64::max);
+        let maxc = inp.clearances.iter().map(|r| r.min).fold(maxc, f64::max);
+        let (group_of, group_clr) = Self::net_groups(&inp);
         let maxw = inp
             .nets
             .iter()
@@ -211,6 +268,11 @@ impl Router {
             gen_seg0: inp.fixed.segments.len(),
             gen_via0: inp.fixed.vias.len(),
             fanout_failed: Vec::new(),
+            group_of,
+            group_clr,
+            rules_of,
+            input_net,
+            stitch_failed: Vec::new(),
             inp,
         };
         r.fanout();
@@ -223,22 +285,15 @@ impl Router {
         let hist = (ncell * nl * if r.inp.broadside.is_some() { 8 } else { 4 }) as f64;
         let tk = (ncell * nl * 4) as f64;
         let vk = (ncell * 2) as f64;
-        let mut keys: Vec<(i64, i64, i64)> = Vec::new();
-        let mut vkeys: Vec<(i64, i64, i64)> = Vec::new();
-        let q = |v: f64| (v * 1e4).round() as i64;
-        for n in 0..nn {
-            if !r.inp.nets[n].route || r.terms[n].len() < 2 {
-                continue;
-            }
-            let ns = &r.inp.nets[n];
-            let pc = ns.pref_clearance.unwrap_or(ns.clearance);
-            for t in &r.terms[n] {
-                let k = (q(ns.clearance), q(pc), q(t.width));
+        let (mut keys, mut vkeys): (Vec<Key>, Vec<Key>) = (Vec::new(), Vec::new());
+        for n in (0..nn).filter(|&n| r.inp.nets[n].route && r.terms[n].len() > 1) {
+            for w in r.widths(n) {
+                let k = r.tkey_of(n, w);
                 if !keys.contains(&k) {
                     keys.push(k);
                 }
             }
-            let k = (q(ns.clearance), q(r.vdia(n)), q(r.vdrill(n)));
+            let k = r.vkey_of(n);
             if r.inp.via.is_some() && nl > 1 && !vkeys.contains(&k) {
                 vkeys.push(k);
             }
@@ -308,6 +363,11 @@ impl Router {
         self.t0.elapsed().as_secs_f64()
     }
 
+    /// asked to stop, or over `time_limit`: every phase ends as soon as it can with legal copper
+    pub(crate) fn halted(&self) -> bool {
+        stop_asked() || (self.inp.time_limit > 0.0 && self.elapsed() > self.inp.time_limit)
+    }
+
     pub(crate) fn all_layers(&self) -> u64 {
         (1u64 << self.nl) - 1
     }
@@ -343,7 +403,8 @@ impl Router {
     }
 
     /// Fan-out: each SMD pad of a pour/plane net gets a via within `max` of its centre on a straight
-    /// (octilinear) stub, the shortest legal one; first the net's via size, then the fallback sizes
+    /// (octilinear) stub, the shortest legal one; first the net's via size, then the fallback sizes. Pads that fixed
+    /// copper already joins to a via are left alone
     pub(crate) fn fanout(&mut self) {
         let fo = match self.inp.fanout.clone() {
             Some(f) => f,
@@ -352,11 +413,25 @@ impl Router {
         for &n in &fo.nets {
             let mut sizes = vec![[self.vdia(n), self.vdrill(n)]];
             sizes.extend(fo.vias.iter().copied());
+            let through = |i: usize| self.inp.pads[i].layers.is_empty();
+            // pads that the copper already there joins to a via or a through-hole pad
+            let served: FxSet<usize> = self
+                .build_terms(n)
+                .into_iter()
+                .filter(|t| t.pads.iter().any(|&i| through(i)) || t.fvias.iter().any(|&v| self.fvia_mask(v).count_ones() > 1))
+                .flat_map(|t| t.pads)
+                .collect();
+            let smd: Vec<usize> = self.all_pads[n].iter().copied().filter(|&i| !through(i) && !fo.in_pad.contains(&i)).collect();
             for &pi in &self.all_pads[n].clone() {
                 let p = self.inp.pads[pi].clone();
                 if p.layers.is_empty() || !p.target {
                     continue; // through-hole pads reach the plane already
                 }
+                if served.contains(&pi) || fo.skip.contains(&pi) {
+                    self.stats.fanout_skipped += 1;
+                    continue;
+                }
+                let first = if fo.in_pad.contains(&pi) { 0.0 } else { self.g };
                 let l = p.layers[0];
                 let w = self.inp.nets[n].width.min(2.0 * p.hw.min(p.hh)).max(0.1);
                 let mut done = false;
@@ -366,10 +441,11 @@ impl Router {
                     let mut cands: Vec<(f64, usize, [f64; 2])> = Vec::new();
                     for (k, &(di, dj)) in DIRS.iter().enumerate() {
                         let u = unit([di as f64, dj as f64]);
-                        let mut t = self.g;
+                        let mut t = first;
                         while t <= fo.max + 1e-9 {
                             let v = add([p.x, p.y], mul(u, t));
-                            if p.dist(v[0], v[1]) >= vd / 2.0 + 0.05 {
+                            // not in the solder area of any pad of the net: solder would run off into the hole
+                            if smd.iter().all(|&q| self.inp.pads[q].dist(v[0], v[1]) >= vd / 2.0 + 0.05) {
                                 cands.push((t, (k + 1) % 2, v)); // diagonals first on equal length (dog-bone)
                             }
                             t += self.g;
@@ -381,12 +457,22 @@ impl Router {
                         if self.via_bad_sz(n, v, vd, vdr, false, 1e-6) || self.seg_bad(n, &stub, false, 1e-6) {
                             continue;
                         }
-                        let si = self.inp.fixed.segments.len();
-                        self.inp.fixed.segments.push(FixedSeg { net: n as i64, layer: l, width: w, a: stub.a, b: v });
-                        self.fseg_bk.insert(seg_bb(stub.a, v, w / 2.0), si as u32);
-                        self.fsegs_of[n].push(si);
+                        if !same(stub.a, v) {
+                            let si = self.inp.fixed.segments.len();
+                            self.inp.fixed.segments.push(FixedSeg { net: n as i64, layer: l, width: w, a: stub.a, b: v, join: None });
+                            self.fseg_bk.insert(seg_bb(stub.a, v, w / 2.0), si as u32);
+                            self.fsegs_of[n].push(si);
+                        }
                         let vi = self.inp.fixed.vias.len();
-                        self.inp.fixed.vias.push(FixedVia { net: n as i64, x: v[0], y: v[1], dia: vd, drill: vdr, layers: Vec::new() });
+                        self.inp.fixed.vias.push(FixedVia {
+                            net: n as i64,
+                            x: v[0],
+                            y: v[1],
+                            dia: vd,
+                            drill: vdr,
+                            layers: Vec::new(),
+                            join: None,
+                        });
                         self.fvia_bk.insert([v[0] - vd / 2.0, v[1] - vd / 2.0, v[0] + vd / 2.0, v[1] + vd / 2.0], vi as u32);
                         self.fvias_of[n].push(vi);
                         self.stats.fanout_vias += 1;
@@ -400,7 +486,12 @@ impl Router {
             }
         }
         if self.inp.verbose || self.inp.progress {
-            eprintln!("fan-out: {} vias, {} pads without", self.stats.fanout_vias, self.fanout_failed.len());
+            eprintln!(
+                "fan-out: {} vias, {} pads already had one, {} pads without",
+                self.stats.fanout_vias,
+                self.stats.fanout_skipped,
+                self.fanout_failed.len()
+            );
         }
     }
 
@@ -481,20 +572,17 @@ impl Router {
                 (Item::Poly(_), Item::Poly(_)) => false,
             }
         };
-        // pads with a join id: joined directly (they need not overlap)
+        // things with a join id: joined directly (they need not overlap)
         let mut by_join: FxMap<i64, usize> = FxMap::default();
         for (ii, it) in items.iter().enumerate() {
-            if let Item::Pad(i) = it {
-                if let Some(j) = self.inp.pads[*i].join {
-                    match by_join.get(&j) {
-                        Some(&f) => {
-                            par.join(ii, f);
-                        }
-                        None => {
-                            by_join.insert(j, ii);
-                        }
-                    }
-                }
+            let id = match *it {
+                Item::Pad(i) => self.inp.pads[i].join,
+                Item::FSeg(i) => self.inp.fixed.segments[i].join,
+                Item::FVia(i) => self.inp.fixed.vias[i].join,
+                Item::Poly(_) => None,
+            };
+            if let Some(j) = id {
+                par.join(ii, *by_join.entry(j).or_insert(ii));
             }
         }
         for i in 0..k {
@@ -569,7 +657,38 @@ impl Router {
     }
 
     pub(crate) fn pclr(&self, a: usize, b: i64) -> f64 {
-        self.pcls(a as i64).max(self.pcls(b))
+        self.pcls(a as i64).max(self.pcls(b)).max(self.between(self.group_of[a], b))
+    }
+
+    /// clearance that a rule between two nets asks for: a net of group g and net m
+    pub(crate) fn between(&self, g: usize, m: i64) -> f64 {
+        if g == 0 || m < 0 || m as usize >= self.group_of.len() {
+            0.0
+        } else {
+            self.group_clr[g][self.group_of[m as usize]]
+        }
+    }
+
+    /// Nets that the same rules between nets name in the same way form a group (0: named by none), so that the obstacle
+    /// rasters can be shared. -> (group of each net, clearance per pair of groups)
+    fn net_groups(inp: &Input) -> (Vec<usize>, Vec<Vec<f64>>) {
+        let sides = |n: usize| -> Vec<(bool, bool)> { inp.clearances.iter().map(|r| (r.a.contains(&n), r.b.contains(&n))).collect() };
+        let mut kinds: Vec<Vec<(bool, bool)>> = vec![vec![(false, false); inp.clearances.len()]];
+        let of = (0..inp.nets.len())
+            .map(|n| {
+                let s = sides(n);
+                kinds.iter().position(|k| *k == s).unwrap_or_else(|| {
+                    kinds.push(s);
+                    kinds.len() - 1
+                })
+            })
+            .collect();
+        let need = |x: &[(bool, bool)], y: &[(bool, bool)]| {
+            let hit = inp.clearances.iter().zip(x.iter().zip(y)).filter(|(_, (p, q))| (p.0 && q.1) || (p.1 && q.0));
+            hit.map(|(r, _)| r.min).fold(0.0, f64::max)
+        };
+        let clr = kinds.iter().map(|x| kinds.iter().map(|y| need(x, y)).collect()).collect();
+        (of, clr)
     }
 
     /// own clearance of a net (0 for no net)
@@ -611,7 +730,7 @@ impl Router {
     }
 
     pub(crate) fn clr(&self, a: usize, b: i64) -> f64 {
-        self.cls(a as i64).max(self.cls(b))
+        self.cls(a as i64).max(self.cls(b)).max(self.between(self.group_of[a], b))
     }
 
     pub(crate) fn mates(&self, n: usize) -> Vec<usize> {

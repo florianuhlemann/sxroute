@@ -23,11 +23,11 @@ impl Router {
         };
         // which pad's net stands on each pad now
         let mut from: Vec<usize> = (0..self.inp.pads.len()).collect();
-        let org: Vec<i64> = self.inp.pads.iter().map(|p| p.net).collect();
+        let org: Vec<i64> = self.inp.pads.iter().map(|p| if p.net < 0 { p.net } else { self.input_net[p.net as usize] as i64 }).collect();
         // by the routed ways out of the group, by the straight distance to the other pads, and by the ways once more
         for by_route in [true, false, true] {
             let sw = self.swaps(routes, by_route);
-            if sw.is_empty() {
+            if sw.is_empty() || self.halted() {
                 continue;
             }
             let mut from2 = from.clone();
@@ -95,6 +95,7 @@ impl Router {
             layer_dir_share.push((self.inp.layers[l].clone(), self.inp.layer_dir[l].clone(), if tot > 0.0 { good / tot } else { 1.0 }));
         }
         let mut out = Output {
+            version: env!("SXROUTE_VERSION"),
             segments: vec![],
             vias: vec![],
             unrouted: vec![],
@@ -111,6 +112,9 @@ impl Router {
             broadside: vec![],
             bundles: vec![],
             lengths: vec![],
+            rules: self.rule_report(routes),
+            stitch_failed: self.stitch_failed.clone(),
+            closed_by: self.closed_by(routes),
             blocked_by: vec![],
             congestion: None,
             swaps: vec![],

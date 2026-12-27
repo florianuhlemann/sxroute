@@ -56,9 +56,21 @@ pub(crate) fn hungarian(cost: &[Vec<f64>]) -> Vec<usize> {
     to
 }
 
+/// a stretch of a routed way: segment, which stretch of it (branches cut it), length
+type Bit = (usize, usize, f64);
+
 impl Router {
     /// routed length between two pads of a net, along its copper `rt` (vias join the layers); with the segments used
     pub(crate) fn path_len(&self, rt: &Route, ends: [usize; 2]) -> Option<(f64, Vec<usize>)> {
+        self.find_path(rt, ends).map(|(l, bits)| (l, bits.into_iter().map(|b| b.0).collect()))
+    }
+
+    /// that way in bits
+    pub(crate) fn path_bits(&self, rt: &Route, ends: [usize; 2]) -> Option<Vec<Bit>> {
+        self.find_path(rt, ends).map(|x| x.1)
+    }
+
+    fn find_path(&self, rt: &Route, ends: [usize; 2]) -> Option<(f64, Vec<Bit>)> {
         let key = |p: [f64; 2]| ((p[0] * 1e4).round() as i64, (p[1] * 1e4).round() as i64);
         let mut ids: std::collections::HashMap<(i64, i64), usize> = std::collections::HashMap::new();
         let mut pts: Vec<[f64; 2]> = Vec::new();
@@ -112,12 +124,12 @@ impl Router {
         }
         let nn = pts.len();
         let mut adj = vec![Vec::new(); nn];
-        for &(a, b, w, i) in &edges {
-            adj[a].push((b, w, i));
-            adj[b].push((a, w, i));
+        for (e, &(a, b, w, _)) in edges.iter().enumerate() {
+            adj[a].push((b, w, e));
+            adj[b].push((a, w, e));
         }
         let mut dist = vec![f64::MAX; nn];
-        let mut prev: Vec<Option<(usize, usize)>> = vec![None; nn];
+        let mut prev: Vec<Option<(usize, usize)>> = vec![None; nn]; // node before, edge
         dist[pad_node[0]] = 0.0;
         let mut done = vec![false; nn];
         loop {
@@ -145,9 +157,10 @@ impl Router {
         }
         let mut used = Vec::new();
         let mut k = pad_node[1];
-        while let Some((u, i)) = prev[k] {
-            if i != usize::MAX {
-                used.push(i);
+        while let Some((u, e)) = prev[k] {
+            let (_, _, len, seg) = edges[e];
+            if seg != usize::MAX {
+                used.push((seg, e, len));
             }
             k = u;
         }

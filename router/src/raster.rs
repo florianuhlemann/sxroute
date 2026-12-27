@@ -4,14 +4,29 @@ use crate::board::*;
 use crate::geom::*;
 use crate::util::*;
 
-/// Obstacle counters for tracks of one (clearance, preferred clearance, width) key, per layer and cell. Counters,
+/// What a raster is made for: clearance, preferred clearance, track width (tracks) or via diameter and drill (vias;
+/// `pc` is not used there), and the group of the net in the rules between two nets
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Key {
+    pub(crate) c: f64,
+    pub(crate) pc: f64,
+    pub(crate) w: f64,
+    pub(crate) drill: f64,
+    pub(crate) group: usize,
+}
+impl PartialEq for Key {
+    fn eq(&self, o: &Key) -> bool {
+        let eq = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        eq(self.c, o.c) && eq(self.pc, o.pc) && eq(self.w, o.w) && eq(self.drill, o.drill) && self.group == o.group
+    }
+}
+
+/// Obstacle counters for tracks of one key, per layer and cell. Counters,
 /// not booleans, so that one net's own copper can be taken out and put back (u8, saturating and then sticky:
 /// a saturated cell stays blocked, which is only ever stricter).
 #[derive(Default)]
 pub(crate) struct TKey {
-    pub(crate) c: f64,
-    pub(crate) pc: f64,
-    pub(crate) w: f64,
+    pub(crate) key: Key,
     /// per layer * ncell + cell, interleaved (one cache line per lookup): [HARD] pads, fixed copper, kept zones,
     /// rule areas, board edge; [NEAR] static items within the preferred clearance; [SOFT] other nets' routed copper
     /// (present occupancy), updated on commit and rip-up; [SNEAR] routed copper within the preferred clearance
@@ -21,12 +36,10 @@ pub(crate) struct TKey {
     pub(crate) pinned: bool,
 }
 
-/// the same for via centres of one (clearance, via diameter, drill) key: one counter per cell (a via spans all layers)
+/// the same for via centres of one key: one counter per cell (a via spans all layers)
 #[derive(Default)]
 pub(crate) struct VKey {
-    pub(crate) c: f64,
-    pub(crate) vd: f64,
-    pub(crate) vdr: f64,
+    pub(crate) key: Key,
     /// [VHARD] static copper, holes, edge; [VSOFT] other nets' routed copper
     pub(crate) cells: Vec<[u8; 2]>,
     pub(crate) stamped: Vec<Route>,

@@ -4,7 +4,8 @@ Sources, in this order:
   1. <board>.kicad_pro  net classes (track width, clearance, via diameter / drill, diff-pair width / gap) and the
                         board-setup minimums (design_settings.rules). Which class a net belongs to is asked from KiCad
                         itself (assign_nets): patterns, direct assignments and several classes on one net;
-  2. <board>.kicad_dru  custom rules: unconditional ones and those with a plain net-class condition. For distances
+  2. <board>.kicad_dru  custom rules: unconditional ones, and clearances and track widths whose condition asks only for
+                        net names and net classes (A.NetName, B.NetClass, ... with *, &&, ||, ! and brackets). For distances
                         (clearances, edge, hole) the stricter of board setup and rule file is used: a router that is
                         stricter than DRC can never cause a DRC error. Via-size minimums follow KiCad's precedence
                         (a custom rule overrides the board-setup value);
@@ -15,6 +16,7 @@ Anything the reader does not understand is listed in `ignored`, never dropped si
 
 usage: python3 project_rules.py <board.kicad_pcb> [router.json]   (prints the rule table)
 """
+import fnmatch
 import glob
 import json
 import os
@@ -117,6 +119,92 @@ def read_dru(path):
     return out
 
 
+TOKEN = re.compile(r"\s*(?:(&&|\|\||==|!=|!|\(|\))|([AB])\.(NetName|NetClass)\b|([AB])\.hasNetclass\(\s*'([^']*)'\s*\)|'([^']*)')")
+
+
+def net_condition(cond):
+    """A rule condition made only of net names and net classes -> (test(a, b), uses A, uses B); a and b are
+    (net name, [class names]). None for any other condition."""
+    toks, at = [], 0
+    cond = cond.strip()
+    while at < len(cond):
+        m = TOKEN.match(cond, at)
+        if not m:
+            return None
+        op, side, field, side2, cls, text = m.groups()
+        toks.append(("op", op) if op else ("field", side, field) if side else ("has", side2, cls) if side2 else ("text", text))
+        at = m.end()
+    used = {t[1] for t in toks if t[0] in ("field", "has")}
+
+    def like(value, pattern):           # as KiCad compares: any case, * and ? in the pattern
+        return fnmatch.fnmatchcase(value.lower(), re.sub(r"\[", "[[]", pattern.lower()))
+
+    def take(*want):
+        if toks and toks[0] in [("op", w) for w in want]:
+            return toks.pop(0)[1]
+        return None
+
+    def either():
+        parts = [both()]
+        while take("||"):
+            parts.append(both())
+        return lambda a, b: any(p(a, b) for p in parts)
+
+    def both():
+        parts = [single()]
+        while take("&&"):
+            parts.append(single())
+        return lambda a, b: all(p(a, b) for p in parts)
+
+    def single():
+        if take("!"):
+            x = single()
+            return lambda a, b: not x(a, b)
+        if take("("):
+            x = either()
+            if not take(")"):
+                raise ValueError
+            return x
+        t = toks.pop(0)
+        if t[0] == "has":
+            return lambda a, b: any(like(c, t[2]) for c in (a if t[1] == "A" else b)[1])
+        op = take("==", "!=")
+        u = toks.pop(0)
+        if t[0] == "text":
+            t, u = u, t
+        if not op or t[0] != "field" or u[0] != "text":
+            raise ValueError
+
+        def same(a, b):
+            name, classes = a if t[1] == "A" else b
+            return any(like(v, u[1]) for v in ([name] if t[2] == "NetName" else classes))
+        return same if op == "==" else lambda a, b: not same(a, b)
+    try:
+        test = either()
+    except (ValueError, IndexError):
+        return None
+    return None if toks else (test, "A" in used, "B" in used)
+
+
+def between_nets(rules, names):
+    """the clearance rules between two nets -> [{"a": [nets], "b": [nets], "min": mm}], each pair of nets once per rule"""
+    out = []
+    of = [(n, net_rule(rules, n)["names"]) for n in names]
+    for _, lo, test in rules["between"]:
+        rows = {}               # nets that go with the same others
+        for n in of:
+            hit = tuple(m[0] for m in of if m is not n and (test(n, m) or test(m, n)))
+            if hit:
+                rows.setdefault(hit, []).append(n[0])
+        seen = set()
+        for hit, a in rows.items():
+            b = [m for m in hit if m not in seen]
+            seen.update(a)
+            if b:
+                out.append({"a": a, "b": b, "min": lo})
+    return out
+
+
 def pair_partner(name, names):
     for a, b in (("P", "N"), ("+", "-")):
         if name.endswith(a) and name[:-1] + b in names:
@@ -149,6 +237,8 @@ def load(board, router_json=None):
         note(f"class {n}", f"width {c['track_width']}, clearance {c['clearance']}, via {c['via_diameter']}/{c['via_drill']}, "
                            f"pair {c['diff_pair_width']}/{c['diff_pair_gap']}", ".kicad_pro net_settings.classes")
     class_min = {}    # minimums per class from the rule file
+    net_min = []      # (width or clearance, mm, test) for the nets a condition names
+    between = []      # (rule, mm, test) for clearances between two nets
     g = {"clearance": bs["min_clearance"], "edge_clearance": bs["min_copper_edge_clearance"],
          "hole_copper": bs["min_hole_clearance"], "hole_to_hole": bs["min_hole_to_hole"], "hole_edge": 0.0,
          "min_track": bs["min_track_width"], "min_via_dia": bs["min_via_diameter"], "min_drill": bs["min_through_hole_diameter"],
@@ -184,6 +274,16 @@ def load(board, router_json=None):
         if c == "track_width" and lo is not None and cond in (None, "A.Type == 'Track'"):
             g["min_track"], gs["min_track"] = max(g["min_track"], lo), f".kicad_dru '{name}'"
             continue
+        by_net = net_condition(cond or "") if c in ("clearance", "track_width") and lo is not None else None
+        if by_net:
+            test, a, b = by_net
+            if not (a and b):
+                net_min.append(("clearance" if c == "clearance" else "width", lo, test))
+            elif c == "clearance":
+                between.append((name, lo, test))
+            if not (a and b) or c == "clearance":
+                note(f"{c} where {cond}", lo, f".kicad_dru '{name}'")
+                continue
         if c == "disallow" and set(vals.get("args", [])) <= {"micro_via", "buried_via", "blind_via"}:
             continue              # the router only makes through vias
         ignored.append((name, f"constraint {c}, condition {cond!r}: not understood by the router"))
@@ -205,7 +305,7 @@ def load(board, router_json=None):
     for k in ("pref_clearance", "priority", "critical", "pair_max_skew"):
         note(f"router {k}", prefs[k], os.path.relpath(rj))
     return {"classes": classes, "class_min": class_min, "nets": {}, "global": g, "prefs": prefs, "sources": src,
-            "ignored": ignored, "problems": problems}
+            "ignored": ignored, "problems": problems, "net_min": net_min, "between": between}
 
 
 def assign_nets(rules, found):
@@ -215,6 +315,9 @@ def assign_nets(rules, found):
         vals = dict(vals)
         for c in names:
             for k, lo in rules["class_min"].get(c, {}).items():
+                vals[k] = max(vals[k], lo)
+        for k, lo, test in rules["net_min"]:
+            if test((net, names), (net, names)):
                 vals[k] = max(vals[k], lo)
         rules["nets"][net] = dict(vals, names=names)
 
